@@ -7,7 +7,10 @@ use crate::{
         project::Project,
         update::{Update, UpdateDraft},
     },
-    ui::input::Input,
+    ui::{
+        input::Input,
+        theme::{Theme, ThemeWatcher},
+    },
     update::updater::Release,
 };
 
@@ -123,6 +126,8 @@ pub struct App {
     /// The update table row the last click selected. Clicking it again opens it;
     /// any key clears it, so a single click never opens a row.
     pub update_click: Option<usize>,
+    pub theme: Theme,
+    pub theme_watcher: ThemeWatcher,
     pub err: Option<String>,
     pub exit: bool,
 }
@@ -142,6 +147,7 @@ impl App {
             if self.pending_release.is_some() && self.is_idle() {
                 self.show_update_popup = true;
             }
+            self.theme_watcher.refresh(&mut self.theme);
 
             terminal.draw(|frame| self.render(frame, &mut text_in))?;
 

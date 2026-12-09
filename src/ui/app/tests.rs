@@ -72,6 +72,8 @@ fn setup() -> (App, Input, Connection) {
             git: GitState::default(),
             clicks: Vec::new(),
             update_click: None,
+            theme: Theme::default(),
+            theme_watcher: ThemeWatcher::none(),
             err: None,
             exit: false,
         },
@@ -1896,4 +1898,36 @@ fn clicking_a_prompt_key_in_a_pane_focuses_that_pane_first() {
     assert!(app.focused_pane == BrowserPane::Plan);
     assert!(app.show_plan_input);
     assert!(!app.show_update_input);
+}
+
+#[test]
+fn render_uses_active_theme_colors() {
+    let (mut app, mut input, _conn) = browser_with_updates();
+    let custom = Theme::from_omarchy_str(
+        r##"
+        background = "#1e1e2e"
+        foreground = "#cdd6f4"
+        accent = "#89b4fa"
+        muted = "#585b70"
+        dark_foreground = "#6c7086"
+        selection = "#45475a"
+        "##,
+    )
+    .unwrap();
+    app.theme = custom;
+
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
+    terminal
+        .draw(|frame| app.render(frame, &mut input))
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+
+    // Unfocused Projects border at (0, 0) uses the theme's border and background.
+    let corner = &buffer[(0, 0)];
+    assert_eq!(corner.bg, custom.background);
+    assert_eq!(corner.fg, custom.border);
+
+    // Focused Latest Update border at (20, 0) uses the theme's accent.
+    let focused_corner = &buffer[(20, 0)];
+    assert_eq!(focused_corner.fg, custom.accent);
 }

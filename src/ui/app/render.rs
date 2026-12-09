@@ -7,7 +7,7 @@ use crate::{
         project::ProjectStep,
         update::{Update, UpdateStep},
     },
-    ui::{input, theme},
+    ui::{input, theme::Theme},
 };
 use chrono::{DateTime, Local, Utc};
 use ratatui::{
@@ -28,7 +28,7 @@ const PREVIEW_HINTS: &str = "(Enter) open | (j/k) scroll | (Ctrl+k) table | (e) 
 impl App {
     pub(super) fn render(&mut self, frame: &mut Frame, text_in: &mut input::Input) {
         self.clicks.clear();
-        frame.render_widget(Block::new().style(theme::BASE), frame.area());
+        frame.render_widget(Block::new().style(self.theme.base()), frame.area());
         if self.show_help {
             // Help covers every page and popup; closing it shows them again.
             self.render_help_window(frame);
@@ -142,7 +142,7 @@ impl App {
         let matches = text_in
             .completion
             .as_ref()
-            .map(|completion| completion_line(completion, usize::from(width)));
+            .map(|completion| completion_line(completion, usize::from(width), &self.theme));
         let matches_height = u16::from(matches.is_some());
         if width < 3 || area.height < 3 + matches_height {
             return;
@@ -154,9 +154,9 @@ impl App {
         );
         let color = if text_in.input.is_empty() {
             lines = wrapped_input(placeholder, usize::MAX, usize::from(width - 2)).0;
-            theme::MUTED
+            self.theme.muted
         } else {
-            theme::TEXT
+            self.theme.text
         };
         let height = (lines.len() + 2).min(usize::from(area.height - matches_height)) as u16;
         let input_area = Rect::new(
@@ -178,7 +178,7 @@ impl App {
             content.block(
                 Block::bordered()
                     .title(title)
-                    .border_style(theme::border(true)),
+                    .border_style(self.theme.border(true)),
             ),
             input_area,
         );
@@ -205,11 +205,11 @@ impl App {
         let name = text_in.project.name.as_deref().unwrap_or("(missing)");
         let details = Paragraph::new(vec![
             Line::from(vec![
-                Span::styled("Name       ", theme::SECONDARY),
+                Span::styled("Name       ", self.theme.secondary()),
                 name.bold(),
             ]),
             Line::from(vec![
-                Span::styled("Directory  ", theme::SECONDARY),
+                Span::styled("Directory  ", self.theme.secondary()),
                 directory.bold(),
             ]),
         ])
@@ -217,7 +217,7 @@ impl App {
             Block::bordered()
                 .title("New Project")
                 .padding(Padding::horizontal(1))
-                .border_style(theme::border(true)),
+                .border_style(self.theme.border(true)),
         );
         frame.render_widget(details, box_area);
     }
@@ -241,11 +241,12 @@ impl App {
             None,
             text_in.update.body.as_deref().unwrap_or("(missing)"),
             text_in.update.next.as_deref().unwrap_or("(missing)"),
+            &self.theme,
         );
         let block = Block::bordered()
             .title(title)
             .padding(Padding::horizontal(1))
-            .border_style(theme::border(true));
+            .border_style(self.theme.border(true));
         let inner = block.inner(area);
         frame.render_widget(block, area);
         render_scrolled(frame, details, inner, &mut self.confirmation_scroll);
@@ -266,7 +267,7 @@ impl App {
         let block = Block::bordered()
             .title("Get Started")
             .padding(Padding::horizontal(1))
-            .border_style(theme::border(true));
+            .border_style(self.theme.border(true));
         let inner = block.inner(box_area);
         self.record_bold_keys(&line, inner);
         frame.render_widget(Paragraph::new(line).block(block), box_area);
@@ -324,13 +325,13 @@ impl App {
                 let item = if self.git.repos.contains(&project.id) {
                     ListItem::new(Line::from(vec![
                         project.name.as_str().into(),
-                        Span::styled(" git", theme::SECONDARY),
+                        Span::styled(" git", self.theme.secondary()),
                     ]))
                 } else {
                     ListItem::new(project.name.as_str())
                 };
                 if self.opened_project_id.as_deref() == Some(project.id.as_str()) {
-                    item.style(theme::ROW.fg(theme::ACCENT))
+                    item.style(self.theme.row().fg(self.theme.accent))
                 } else {
                     item
                 }
@@ -341,7 +342,7 @@ impl App {
         let list = List::new(projects).highlight_symbol("> ").block(
             Block::bordered()
                 .title("Projects")
-                .border_style(theme::border(projects_focused)),
+                .border_style(self.theme.border(projects_focused)),
         );
         frame.render_stateful_widget(list, project_list_area, &mut self.project_selection);
         self.record_list_rows(
@@ -357,13 +358,14 @@ impl App {
                 .updates
                 .first()
                 .is_some_and(|latest| latest.id == update.id);
-            let text = update_text(update);
+            let text = update_text(update, &self.theme);
             let mut block = Block::bordered()
                 .title(if is_latest { "Latest Update" } else { "Update" })
                 .padding(Padding::horizontal(1))
-                .border_style(theme::border(
-                    self.focused_pane == BrowserPane::LatestUpdate,
-                ));
+                .border_style(
+                    self.theme
+                        .border(self.focused_pane == BrowserPane::LatestUpdate),
+                );
             if let Some(git_summary) = git_summary {
                 block = block.title_top(git_summary);
             }
@@ -380,10 +382,11 @@ impl App {
                 }
                 let (msg, style) = (vec![prompt.into(), "Enter".bold()], Style::default());
                 let text = Text::from(Line::from(msg)).patch_style(style);
-                let project_message = Paragraph::new(text).style(theme::SECONDARY).block(
-                    Block::bordered().border_style(theme::border(
-                        self.focused_pane == BrowserPane::LatestUpdate,
-                    )),
+                let project_message = Paragraph::new(text).style(self.theme.secondary()).block(
+                    Block::bordered().border_style(
+                        self.theme
+                            .border(self.focused_pane == BrowserPane::LatestUpdate),
+                    ),
                 );
                 frame.render_widget(project_message, latest_update_area);
             } else if self.updates.is_empty() {
@@ -401,18 +404,16 @@ impl App {
                     self.record_bold_keys(&line, inner);
                 }
                 let text = Text::from(line).patch_style(style);
-                let mut block =
-                    Block::bordered()
-                        .title("Latest Update")
-                        .border_style(theme::border(
-                            self.focused_pane == BrowserPane::LatestUpdate,
-                        ));
+                let mut block = Block::bordered().title("Latest Update").border_style(
+                    self.theme
+                        .border(self.focused_pane == BrowserPane::LatestUpdate),
+                );
                 if let Some(git_summary) = git_summary {
                     block = block.title_top(git_summary);
                 }
                 let project_message = Paragraph::new(text)
                     .wrap(Wrap { trim: false })
-                    .style(theme::SECONDARY)
+                    .style(self.theme.secondary())
                     .block(block);
                 frame.render_widget(project_message, latest_update_area);
             }
@@ -435,11 +436,11 @@ impl App {
         }
         let mut block = Block::bordered()
             .title("Plan")
-            .border_style(theme::border(self.focused_pane == BrowserPane::Plan));
+            .border_style(self.theme.border(self.focused_pane == BrowserPane::Plan));
         if !self.plan.is_empty() {
             block = block.title_top(
                 Line::from(format!(" {} ", counts.join(" · ")))
-                    .style(theme::SECONDARY)
+                    .style(self.theme.secondary())
                     .right_aligned(),
             );
         }
@@ -464,7 +465,9 @@ impl App {
                 self.record_bold_keys(&line, inner);
             }
             frame.render_widget(
-                Paragraph::new(line).style(theme::SECONDARY).block(block),
+                Paragraph::new(line)
+                    .style(self.theme.secondary())
+                    .block(block),
                 area,
             );
             return;
@@ -506,7 +509,7 @@ impl App {
             Span::raw(format!("{mark} {}", item.text)),
             Span::raw(format!("  {}", details.join(" · "))),
         ])
-        .style(theme::SECONDARY)
+        .style(self.theme.secondary())
     }
 
     fn git_summary_line(&self) -> Option<Line<'static>> {
@@ -530,7 +533,7 @@ impl App {
 
         Some(
             Line::from(format!(" {} ", parts.join(" · ")))
-                .style(theme::SECONDARY)
+                .style(self.theme.secondary())
                 .right_aligned(),
         )
     }
@@ -550,30 +553,30 @@ impl App {
         // Room for a row at the widest the list gets: half the screen, less the "> " marker and borders.
         let max_row_width = usize::from(content_area.width / 2).saturating_sub(4);
         let (title, items, selection) = if let Some(branch) = &self.git.opened_branch {
-            let entries: Vec<ListItem<'_>> =
-                self.git
-                    .entries
-                    .iter()
-                    .map(|entry| match entry {
-                        GitEntry::Uncommitted => ListItem::new("Uncommitted changes")
-                            .style(Style::new().fg(theme::ACCENT)),
-                        GitEntry::Commit(commit) => {
-                            // Shorten the subject rather than lose the age off the end.
-                            let age = format!(" · {}", format::relative_time(commit.time));
-                            let subject_width = max_row_width.saturating_sub(
-                                Span::raw(commit.short_sha.as_str()).width()
-                                    + 1
-                                    + Span::raw(age.as_str()).width(),
-                            );
-                            ListItem::new(Line::from(vec![
-                                Span::styled(commit.short_sha.as_str(), theme::SECONDARY),
-                                " ".into(),
-                                truncate(&commit.subject, subject_width).into(),
-                                Span::styled(age, theme::SECONDARY),
-                            ]))
-                        }
-                    })
-                    .collect();
+            let entries: Vec<ListItem<'_>> = self
+                .git
+                .entries
+                .iter()
+                .map(|entry| match entry {
+                    GitEntry::Uncommitted => ListItem::new("Uncommitted changes")
+                        .style(Style::new().fg(self.theme.accent)),
+                    GitEntry::Commit(commit) => {
+                        // Shorten the subject rather than lose the age off the end.
+                        let age = format!(" · {}", format::relative_time(commit.time));
+                        let subject_width = max_row_width.saturating_sub(
+                            Span::raw(commit.short_sha.as_str()).width()
+                                + 1
+                                + Span::raw(age.as_str()).width(),
+                        );
+                        ListItem::new(Line::from(vec![
+                            Span::styled(commit.short_sha.as_str(), self.theme.secondary()),
+                            " ".into(),
+                            truncate(&commit.subject, subject_width).into(),
+                            Span::styled(age, self.theme.secondary()),
+                        ]))
+                    }
+                })
+                .collect();
             (
                 format!("Commits · {branch}"),
                 entries,
@@ -587,13 +590,13 @@ impl App {
                 .map(|branch| {
                     let age = Span::styled(
                         format!(" · {}", format::relative_time(branch.last_commit)),
-                        theme::SECONDARY,
+                        self.theme.secondary(),
                     );
                     if branch.is_head {
                         ListItem::new(Line::from(vec![
                             Span::styled(
                                 format!("* {}", branch.name),
-                                Style::new().fg(theme::ACCENT),
+                                Style::new().fg(self.theme.accent),
                             ),
                             age,
                         ]))
@@ -625,11 +628,11 @@ impl App {
 
         let block = Block::bordered()
             .title(title)
-            .border_style(theme::border(list_focused));
+            .border_style(self.theme.border(list_focused));
         let len = items.len();
         if items.is_empty() {
             let message = Paragraph::new("No commits yet")
-                .style(theme::SECONDARY)
+                .style(self.theme.secondary())
                 .block(block);
             frame.render_widget(message, list_area);
         } else {
@@ -649,13 +652,13 @@ impl App {
             let mut lines: Vec<Line<'_>> = diff
                 .stat
                 .lines()
-                .map(|line| Line::from(line).style(theme::SECONDARY))
+                .map(|line| Line::from(line).style(self.theme.secondary()))
                 .collect();
             if !diff.untracked.is_empty() {
                 if !lines.is_empty() {
                     lines.push(Line::from(""));
                 }
-                lines.push(Line::from("Untracked:").style(theme::HEADING));
+                lines.push(Line::from("Untracked:").style(self.theme.heading()));
                 lines.extend(
                     diff.untracked
                         .iter()
@@ -664,18 +667,18 @@ impl App {
             }
             if !diff.patch.is_empty() {
                 lines.push(Line::from(""));
-                lines.extend(diff.patch.iter().map(|line| diff_line(line)));
+                lines.extend(diff.patch.iter().map(|line| diff_line(line, &self.theme)));
             }
             if diff.truncated {
-                lines.push(Line::from("… truncated").style(theme::SECONDARY));
+                lines.push(Line::from("… truncated").style(self.theme.secondary()));
             }
             if lines.is_empty() {
-                lines.push(Line::from("No changes").style(theme::SECONDARY));
+                lines.push(Line::from("No changes").style(self.theme.secondary()));
             }
 
             let block = Block::bordered()
                 .title(self.git.diff_title.as_str())
-                .border_style(theme::border(diff_focused));
+                .border_style(self.theme.border(diff_focused));
             let inner = block.inner(diff_area);
             frame.render_widget(block, diff_area);
             render_scrolled(frame, Text::from(lines), inner, &mut self.git.diff_scroll);
@@ -691,11 +694,11 @@ impl App {
             let text = Text::from(Line::from(msg)).patch_style(style);
             let diff_message = Paragraph::new(text)
                 .wrap(Wrap { trim: false })
-                .style(theme::SECONDARY)
+                .style(self.theme.secondary())
                 .block(
                     Block::bordered()
                         .title("Diff")
-                        .border_style(theme::border(diff_focused)),
+                        .border_style(self.theme.border(diff_focused)),
                 );
             frame.render_widget(diff_message, diff_area);
         }
@@ -714,14 +717,14 @@ impl App {
 
         if let Some(error) = &self.err {
             frame.render_widget(
-                Paragraph::new(error.as_str()).style(Style::new().fg(theme::ERROR)),
+                Paragraph::new(error.as_str()).style(Style::new().fg(self.theme.error)),
                 error_area,
             );
         }
         for (row, line) in help_lines.iter().enumerate() {
             let row_area = Rect::new(help_area.x, help_area.y + row as u16, help_area.width, 1);
             frame.render_widget(
-                Paragraph::new(line.as_str()).style(theme::SECONDARY),
+                Paragraph::new(line.as_str()).style(self.theme.secondary()),
                 row_area,
             );
             self.record_hints(line, row_area);
@@ -782,13 +785,13 @@ impl App {
             Line::from(description),
             Line::from(note),
             Line::from(""),
-            Line::from(keys).style(theme::SECONDARY),
+            Line::from(keys).style(self.theme.secondary()),
         ])
-        .style(theme::BASE)
+        .style(self.theme.base())
         .block(
             Block::bordered()
                 .title(title)
-                .border_style(Style::new().fg(theme::ERROR)),
+                .border_style(Style::new().fg(self.theme.error)),
         );
 
         frame.render_widget(Clear, popup);
@@ -817,13 +820,13 @@ impl App {
             Line::from(format!("You are on v{}.", env!("CARGO_PKG_VERSION"))),
             Line::from("Installing will close Trail."),
             Line::from(""),
-            Line::from(keys).style(theme::SECONDARY),
+            Line::from(keys).style(self.theme.secondary()),
         ])
-        .style(theme::BASE)
+        .style(self.theme.base())
         .block(
             Block::bordered()
                 .title("Update available")
-                .border_style(theme::border(true)),
+                .border_style(self.theme.border(true)),
         );
 
         frame.render_widget(Clear, popup);
@@ -843,11 +846,11 @@ impl App {
         self.add_click(preview_area, preview_area, Click::Focus(ctrl('j')));
         let table_block = Block::bordered()
             .title("Updates")
-            .border_style(theme::border(!preview_focused));
+            .border_style(self.theme.border(!preview_focused));
         let preview_block = Block::bordered()
             .title("Preview")
             .padding(Padding::horizontal(1))
-            .border_style(theme::border(preview_focused));
+            .border_style(self.theme.border(preview_focused));
         let table_inner = table_block.inner(table_area);
         let preview_inner = preview_block.inner(preview_area);
         frame.render_widget(table_block, table_area);
@@ -856,7 +859,7 @@ impl App {
         if self.updates.is_empty() {
             frame.render_widget(
                 Paragraph::new("No updates are available for this project.")
-                    .style(theme::SECONDARY),
+                    .style(self.theme.secondary()),
                 table_inner,
             );
             return;
@@ -872,7 +875,7 @@ impl App {
 
         let header = ["Title", "Body", "Next", "Created", "Edited"]
             .into_iter()
-            .map(|title| Cell::from(title).style(theme::HEADING))
+            .map(|title| Cell::from(title).style(self.theme.heading()))
             .collect::<Row>();
         let first_line = |text: &str| text.lines().next().unwrap_or_default().to_string();
         let rows = self.updates.iter().map(|update| {
@@ -880,13 +883,13 @@ impl App {
                 Cell::from(update.title.clone()),
                 Cell::from(first_line(&update.body)),
                 Cell::from(first_line(&update.next)),
-                Cell::from(format::relative_time(update.created_at)).style(theme::SECONDARY),
+                Cell::from(format::relative_time(update.created_at)).style(self.theme.secondary()),
                 Cell::from(if update.updated_at > update.created_at {
                     format::relative_time(update.updated_at)
                 } else {
                     String::new()
                 })
-                .style(theme::SECONDARY),
+                .style(self.theme.secondary()),
             ])
         });
         let table = Table::new(
@@ -901,7 +904,7 @@ impl App {
         )
         .header(header)
         .column_spacing(2)
-        .row_highlight_style(theme::ROW)
+        .row_highlight_style(self.theme.row())
         .highlight_symbol("> ")
         .highlight_spacing(ratatui::widgets::HighlightSpacing::Always);
         frame.render_stateful_widget(table, rows_area, &mut self.update_selection);
@@ -926,7 +929,7 @@ impl App {
         {
             render_scrolled(
                 frame,
-                update_text(update),
+                update_text(update, &self.theme),
                 preview_inner,
                 &mut self.preview_scroll,
             );
@@ -946,8 +949,8 @@ impl App {
         frame.render_stateful_widget(
             Scrollbar::default()
                 .orientation(ratatui::widgets::ScrollbarOrientation::VerticalRight)
-                .thumb_style(Style::new().fg(theme::ACCENT))
-                .track_style(Style::new().fg(theme::BORDER))
+                .thumb_style(Style::new().fg(self.theme.accent))
+                .track_style(Style::new().fg(self.theme.border))
                 .begin_symbol(None)
                 .end_symbol(None),
             scrollbar_area,
@@ -956,8 +959,9 @@ impl App {
     }
 
     fn render_help_window(&mut self, frame: &mut Frame) {
+        let heading = self.theme.heading();
         let help = Text::from(vec![
-            Line::from("Browser").style(theme::HEADING),
+            Line::from("Browser").style(heading),
             Line::from("A: new project"),
             Line::from("q: quit"),
             Line::from("j / Down, k / Up: select a project (Projects focused)"),
@@ -974,7 +978,7 @@ impl App {
             Line::from("u: update table (requires an open project)"),
             Line::from("g: git view (Latest Update focused, requires a git project)"),
             Line::from(""),
-            Line::from("Plan").style(theme::HEADING),
+            Line::from("Plan").style(heading),
             Line::from("j / Down, k / Up: select an item"),
             Line::from("g / G: first / last item"),
             Line::from("a: add an item to the end of the plan"),
@@ -987,7 +991,7 @@ impl App {
             Line::from("c: show or hide done and dropped items"),
             Line::from("Ctrl+k: focus Latest Update"),
             Line::from(""),
-            Line::from("Update table").style(theme::HEADING),
+            Line::from("Update table").style(heading),
             Line::from("j / Down, k / Up: select row"),
             Line::from("g / G: first / last update"),
             Line::from("Ctrl+j: focus Preview (j/k then scroll it)"),
@@ -998,7 +1002,7 @@ impl App {
             Line::from("Backspace: back"),
             Line::from("q: quit"),
             Line::from(""),
-            Line::from("Git view").style(theme::HEADING),
+            Line::from("Git view").style(heading),
             Line::from("j / Down, k / Up: select a branch or commit (list focused)"),
             Line::from("g / G: first / last branch or commit (list focused)"),
             Line::from("Enter: open branch commits / show commit diff"),
@@ -1010,7 +1014,7 @@ impl App {
             Line::from("Backspace: back (diff, commits, branches, close)"),
             Line::from("q: quit"),
             Line::from(""),
-            Line::from("Project, update and plan item forms").style(theme::HEADING),
+            Line::from("Project, update and plan item forms").style(heading),
             Line::from("Type: insert text"),
             Line::from("Left / Right: move cursor"),
             Line::from("Backspace: delete previous character"),
@@ -1019,18 +1023,18 @@ impl App {
             Line::from("Shift+Enter: new line in update body / next"),
             Line::from("Esc: cancel"),
             Line::from(""),
-            Line::from("Delete confirmation").style(theme::HEADING),
+            Line::from("Delete confirmation").style(heading),
             Line::from("Enter: confirm deletion"),
             Line::from("Esc: cancel"),
             Line::from(""),
-            Line::from("Mouse").style(theme::HEADING),
+            Line::from("Mouse").style(heading),
             Line::from("Click a project, branch or commit: open it"),
             Line::from("Click an update table row: select it, click again to open"),
             Line::from("Click a pane: focus it"),
             Line::from("Click a key in a help row or prompt: same as pressing it"),
             Line::from("Scroll: scroll or move the selection in the pane under the cursor"),
             Line::from(""),
-            Line::from("Help").style(theme::HEADING),
+            Line::from("Help").style(heading),
             Line::from("?: open help from any page except the forms"),
             Line::from("j/k or Up/Down: scroll"),
             Line::from("PgUp/PgDn, Home/End: scroll details, confirmation, diff or help"),
@@ -1044,7 +1048,7 @@ impl App {
         );
         let block = Block::bordered()
             .title("Trail keybindings")
-            .border_style(theme::border(true));
+            .border_style(self.theme.border(true));
         let inner = block.inner(window_area);
         frame.render_widget(block, window_area);
         render_scrolled(frame, help, inner, &mut self.help_scroll);
@@ -1092,7 +1096,7 @@ fn wrap_hints(text: &str, width: u16) -> Vec<String> {
 
 /// An update as people read it: title, when and where it was written, the
 /// body, and what to do next.
-fn update_text(update: &Update) -> Text<'static> {
+fn update_text(update: &Update, theme: &Theme) -> Text<'static> {
     let date = |time: DateTime<Utc>| {
         let local = time.with_timezone(&Local).format("%d %b %Y, %H:%M");
         format!("{} ({local})", format::relative_time(time))
@@ -1112,33 +1116,39 @@ fn update_text(update: &Update) -> Text<'static> {
         Some(written.join(" · ")),
         &update.body,
         &update.next,
+        theme,
     )
 }
 
 /// The layout `update_text` uses, also for drafts, which have no `written` line yet.
-fn update_lines(title: &str, written: Option<String>, body: &str, next: &str) -> Text<'static> {
-    let mut lines =
-        vec![Line::from(title.to_string()).style(Style::new().fg(theme::BRIGHT).bold())];
-    lines.extend(written.map(|written| Line::from(written).style(theme::SECONDARY)));
+fn update_lines(
+    title: &str,
+    written: Option<String>,
+    body: &str,
+    next: &str,
+    theme: &Theme,
+) -> Text<'static> {
+    let mut lines = vec![Line::from(title.to_string()).style(Style::new().fg(theme.bright).bold())];
+    lines.extend(written.map(|written| Line::from(written).style(theme.secondary())));
     lines.push(Line::from(""));
     lines.extend(body.lines().map(|line| Line::from(line.to_string())));
-    lines.extend([Line::from(""), Line::from("Next").style(theme::HEADING)]);
+    lines.extend([Line::from(""), Line::from("Next").style(theme.heading())]);
     lines.extend(next.lines().map(|line| Line::from(line.to_string())));
     Text::from(lines)
 }
 
-fn diff_line(line: &str) -> Line<'static> {
+fn diff_line(line: &str, theme: &Theme) -> Line<'static> {
     let style =
         if line.starts_with("diff --git") || line.starts_with("+++") || line.starts_with("---") {
             Style::new().bold()
         } else if line.starts_with("@@") {
-            theme::SECONDARY
+            theme.secondary()
         } else if line.starts_with('+') {
-            Style::new().fg(theme::ADDED)
+            Style::new().fg(theme.added)
         } else if line.starts_with('-') {
-            Style::new().fg(theme::REMOVED)
+            Style::new().fg(theme.removed)
         } else {
-            theme::SECONDARY
+            theme.secondary()
         };
     // Tabs have no cell width, so expand them before wrapping.
     Line::from(line.replace('\t', "    ")).style(style)
@@ -1146,7 +1156,7 @@ fn diff_line(line: &str) -> Line<'static> {
 
 /// The folders Tab matched, as many as fit in `width`, showing the page that
 /// holds the selected one.
-fn completion_line(completion: &input::Completion, width: usize) -> Line<'static> {
+fn completion_line(completion: &input::Completion, width: usize, theme: &Theme) -> Line<'static> {
     let names: Vec<String> = completion
         .matches
         .iter()
@@ -1175,23 +1185,23 @@ fn completion_line(completion: &input::Completion, width: usize) -> Line<'static
         if selected_shown || end >= names.len() {
             let mut spans = Vec::new();
             if start > 0 {
-                spans.push(Span::styled("… ", theme::SECONDARY));
+                spans.push(Span::styled("… ", theme.secondary()));
             }
             for (i, name) in names.iter().enumerate().take(end).skip(start) {
                 if i > start {
                     spans.push(Span::raw("  "));
                 }
                 let style = if completion.selected == Some(i) {
-                    theme::CELL
+                    theme.cell()
                 } else {
-                    theme::SECONDARY
+                    theme.secondary()
                 };
                 spans.push(Span::styled(name.clone(), style));
             }
             if end < names.len() {
                 spans.push(Span::styled(
                     format!("  +{} more", names.len() - end),
-                    theme::SECONDARY,
+                    theme.secondary(),
                 ));
             }
             return Line::from(spans);

@@ -42,6 +42,7 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
 
     let conn = database::sqlite::create_database()?;
     let mut terminal = ratatui::init();
+    let (theme_watcher, theme) = ui::theme::ThemeWatcher::omarchy();
 
     let mut app = ui::app::App {
         update_rx: rx,
@@ -75,6 +76,8 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
         git: GitState::default(),
         clicks: Vec::new(),
         update_click: None,
+        theme,
+        theme_watcher,
         err: None,
         exit: false,
     };
