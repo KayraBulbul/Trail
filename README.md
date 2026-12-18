@@ -6,7 +6,25 @@ Your AI coding agents (Claude Code, Codex, ...) read and write the same log from
 
 ## Install
 
-Linux / macOS:
+Homebrew (macOS and Linux x86_64):
+
+```sh
+brew install KayraBulbul/tap/trail
+```
+
+Cargo (crates.io):
+
+```sh
+cargo install trail-cli
+```
+
+Arch Linux (AUR):
+
+```sh
+yay -S trail-bin
+```
+
+Install script (Linux / macOS):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/KayraBulbul/Trail/main/install.sh | sh
@@ -18,7 +36,7 @@ Windows (PowerShell):
 irm https://raw.githubusercontent.com/KayraBulbul/Trail/main/install.ps1 | iex
 ```
 
-The installer downloads the latest release and checks it against the release's SHA256 checksums before installing. Run `trail update` to install a newer version later. The TUI also lets you know when one is out.
+The install scripts download the latest release and check it against the release's SHA256 checksums before installing. Run `trail update` to update direct installs later (`brew upgrade trail`, `cargo install trail-cli`, or your AUR helper for package-manager installs). The TUI also lets you know when a new version is out.
 
 ## Getting started
 
@@ -159,7 +177,7 @@ Everything is stored locally in a single SQLite database. Nothing is sent anywhe
 | macOS | `~/Library/Application Support/trail/trail.db` |
 | Windows | `%LOCALAPPDATA%\trail\trail.db` |
 
-To uninstall, delete the `trail` binary (`~/.local/bin/trail` on Linux and macOS, `%LOCALAPPDATA%\Programs\trail` on Windows) and, if you want to remove your data too, the `trail` folder above.
+To uninstall, remove Trail with the package manager you used (`brew uninstall trail`, `cargo uninstall trail-cli`, or `sudo pacman -R trail-bin`) or delete the `trail` binary (`~/.local/bin/trail` on Linux and macOS, `%LOCALAPPDATA%\Programs\trail` on Windows). If you want to remove your data too, delete the `trail` folder above.
 
 ## Contributing
 

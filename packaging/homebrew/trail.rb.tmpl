@@ -1,0 +1,32 @@
+class Trail < Formula
+  desc "Shared project log of where you left off for you and your AI coding agents"
+  homepage "https://github.com/KayraBulbul/Trail"
+  version "{{VERSION}}"
+  license "MIT"
+
+  on_macos do
+    on_arm do
+      url "https://github.com/KayraBulbul/Trail/releases/download/v{{VERSION}}/trail-macos-aarch64.tar.gz"
+      sha256 "{{SHA256_MACOS_AARCH64}}"
+    end
+
+    on_intel do
+      url "https://github.com/KayraBulbul/Trail/releases/download/v{{VERSION}}/trail-macos-x86_64.tar.gz"
+      sha256 "{{SHA256_MACOS_X86_64}}"
+    end
+  end
+
+  on_linux do
+    depends_on arch: :x86_64
+    url "https://github.com/KayraBulbul/Trail/releases/download/v{{VERSION}}/trail-linux-x86_64.tar.gz"
+    sha256 "{{SHA256_LINUX_X86_64}}"
+  end
+
+  def install
+    bin.install "trail"
+  end
+
+  test do
+    assert_match version.to_s, shell_output("#{bin}/trail --version")
+  end
+end

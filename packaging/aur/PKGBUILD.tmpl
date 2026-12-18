@@ -1,0 +1,25 @@
+# Maintainer: Kayra Bulbul <https://github.com/KayraBulbul>
+pkgname=trail-bin
+pkgver={{VERSION}}
+pkgrel=1
+pkgdesc="A shared log of where you left off on each project, for you and your AI coding agents"
+arch=('x86_64')
+url="https://github.com/KayraBulbul/Trail"
+license=('MIT')
+depends=('glibc' 'gcc-libs')
+optdepends=('git: branch, commit, and diff views')
+provides=('trail')
+conflicts=('trail')
+source=(
+  "${pkgname}-${pkgver}.tar.gz::https://github.com/KayraBulbul/Trail/releases/download/v${pkgver}/trail-linux-x86_64.tar.gz"
+  "LICENSE-${pkgver}::https://raw.githubusercontent.com/KayraBulbul/Trail/v${pkgver}/LICENSE"
+)
+sha256sums=(
+  '{{SHA256_LINUX_X86_64}}'
+  '{{SHA256_LICENSE}}'
+)
+
+package() {
+  install -Dm755 "${srcdir}/trail" "${pkgdir}/usr/bin/trail"
+  install -Dm644 "${srcdir}/LICENSE-${pkgver}" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}
