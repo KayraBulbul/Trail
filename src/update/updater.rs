@@ -89,6 +89,10 @@ pub fn ignore_version(release: &Release) -> Result<(), Box<dyn std::error::Error
 }
 
 pub fn install_update(release: Release) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(pm) = current_package_manager() {
+        return Err(pm.self_update_message().into());
+    }
+
     let ext = if OS == "windows" { "zip" } else { "tar.gz" };
     let expected = format!("trail-{OS}-{ARCH}.{ext}");
 
@@ -235,4 +239,105 @@ fn load_local_data() -> Result<(LocalData, PathBuf), Box<dyn std::error::Error>>
 fn save_local_data(data: &LocalData, path: &PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     fs::write(path, serde_json::to_string_pretty(data)?)?;
     Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PackageManager {
+    Homebrew,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    System,
+}
+
+impl PackageManager {
+    pub fn upgrade_hint(self) -> &'static str {
+        match self {
+            Self::Homebrew => "Update with: brew upgrade trail",
+            Self::System => "Update via your package manager (e.g. yay -Syu trail-bin)",
+        }
+    }
+
+    pub fn self_update_message(self) -> &'static str {
+        match self {
+            Self::Homebrew => "Trail is installed via Homebrew. Update it with: brew upgrade trail",
+            Self::System => {
+                "Trail is installed as a system package. Update it with your package manager (for example: yay -Syu trail-bin)."
+            }
+        }
+    }
+}
+
+pub fn current_package_manager() -> Option<PackageManager> {
+    let exe = std::env::current_exe().ok()?;
+    let resolved = fs::canonicalize(&exe).unwrap_or(exe);
+    detect_package_manager(&resolved)
+}
+
+pub fn update_available_line(latest: &Version) -> String {
+    match current_package_manager() {
+        Some(pm) => format!("Update available: v{latest}. {}.", pm.upgrade_hint()),
+        None => format!("Update available: v{latest}. Run `trail update` to install it."),
+    }
+}
+
+fn detect_package_manager(exe: &Path) -> Option<PackageManager> {
+    let mut cellar_roots = vec![
+        PathBuf::from("/opt/homebrew/Cellar"),
+        PathBuf::from("/usr/local/Cellar"),
+        PathBuf::from("/home/linuxbrew/.linuxbrew/Cellar"),
+    ];
+    if let Some(cellar) = std::env::var_os("HOMEBREW_CELLAR").filter(|v| !v.is_empty()) {
+        cellar_roots.push(PathBuf::from(cellar));
+    }
+    if let Some(prefix) = std::env::var_os("HOMEBREW_PREFIX").filter(|v| !v.is_empty()) {
+        cellar_roots.push(PathBuf::from(prefix).join("Cellar"));
+    }
+
+    let is_homebrew = cellar_roots.iter().any(|root| {
+        exe.starts_with(root)
+            || fs::canonicalize(root)
+                .ok()
+                .is_some_and(|canon| exe.starts_with(canon))
+    });
+    if is_homebrew {
+        return Some(PackageManager::Homebrew);
+    }
+
+    #[cfg(target_os = "linux")]
+    if exe == Path::new("/usr/bin/trail") {
+        return Some(PackageManager::System);
+    }
+
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_homebrew_install_paths() {
+        for path in [
+            "/opt/homebrew/Cellar/trail/1.2.1/bin/trail",
+            "/usr/local/Cellar/trail/1.2.1/bin/trail",
+            "/home/linuxbrew/.linuxbrew/Cellar/trail/1.2.1/bin/trail",
+        ] {
+            let pm = detect_package_manager(Path::new(path)).unwrap();
+            assert_eq!(pm, PackageManager::Homebrew);
+            assert!(pm.self_update_message().contains("brew upgrade trail"));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn detects_linux_system_package_path() {
+        let pm = detect_package_manager(Path::new("/usr/bin/trail")).unwrap();
+        assert_eq!(pm, PackageManager::System);
+        assert!(pm.self_update_message().contains("trail-bin"));
+    }
+
+    #[test]
+    fn allows_self_update_for_user_local_installs() {
+        assert!(detect_package_manager(Path::new("/home/user/.local/bin/trail")).is_none());
+        assert!(detect_package_manager(Path::new("/home/user/.cargo/bin/trail")).is_none());
+    }
 }

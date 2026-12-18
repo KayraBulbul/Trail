@@ -805,7 +805,7 @@ impl App {
         };
 
         let area = frame.area();
-        let width = area.width.min(60);
+        let width = area.width.min(64);
         let height = area.height.min(8);
         let popup = Rect::new(
             area.x + (area.width - width) / 2,
@@ -813,12 +813,19 @@ impl App {
             width,
             height,
         );
-        let keys = "(i) install | (Esc) later | (n) don't remind me";
+        let pm = crate::update::updater::current_package_manager();
+        let (action_line, keys) = match pm {
+            Some(pm) => (pm.upgrade_hint(), "(Esc) later | (n) don't remind me"),
+            None => (
+                "Installing will close Trail.",
+                "(i) install | (Esc) later | (n) don't remind me",
+            ),
+        };
         let message = Paragraph::new(vec![
             Line::from(format!("Trail {} is available", release.tag_name).bold()),
             Line::from(""),
             Line::from(format!("You are on v{}.", env!("CARGO_PKG_VERSION"))),
-            Line::from("Installing will close Trail."),
+            Line::from(action_line),
             Line::from(""),
             Line::from(keys).style(self.theme.secondary()),
         ])
