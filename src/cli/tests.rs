@@ -312,3 +312,144 @@ fn status_lists_the_open_plan_and_plan_all_marks_closed_items() {
     let error = trail(&conn, &folder.0, &["plan", "done", "1"], "").unwrap_err();
     assert_eq!(error, "plan item 1 is already done");
 }
+
+#[test]
+fn hook_command_formats_session_start_and_stop_block_json() {
+    let (conn, folder) = (database(), Folder::new());
+    let state = Folder::new();
+
+    let git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&folder.0)
+            .args([
+                "-c",
+                "user.name=Trail Test",
+                "-c",
+                "user.email=test@trail.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    };
+    git(&["init", "-q", "-b", "main"]);
+    std::fs::write(folder.0.join("app.rs"), "fn main() {}\n").unwrap();
+    git(&["add", "app.rs"]);
+    git(&["commit", "-q", "-m", "init"]);
+
+    trail(&conn, &folder.0, &["init", "--name", "Demo"], "").unwrap();
+    trail(&conn, &folder.0, &["plan", "add", "Add tests"], "").unwrap();
+
+    let start_in = serde_json::json!({
+        "session_id": "sess-1",
+        "cwd": folder.0,
+        "hook_event_name": "SessionStart"
+    })
+    .to_string();
+    let start_out = execute_hook(
+        &conn,
+        &folder.0,
+        Some(&state.0),
+        None,
+        &mut start_in.as_bytes(),
+    )
+    .expect("SessionStart should emit context");
+    assert!(start_out.contains("Trail project context:"), "{start_out}");
+    assert!(start_out.contains("Demo  "), "{start_out}");
+    assert!(start_out.contains("Add tests"), "{start_out}");
+
+    std::fs::write(folder.0.join("app.rs"), "fn main() { println!(\"hi\"); }\n").unwrap();
+
+    let stop_in = serde_json::json!({
+        "session_id": "sess-1",
+        "cwd": folder.0,
+        "hook_event_name": "Stop",
+        "stop_hook_active": false
+    })
+    .to_string();
+    let stop_out = execute_hook(
+        &conn,
+        &folder.0,
+        Some(&state.0),
+        None,
+        &mut stop_in.as_bytes(),
+    )
+    .expect("Stop should block after edits");
+    let parsed: serde_json::Value = serde_json::from_str(&stop_out).unwrap();
+    assert_eq!(parsed["decision"], "block");
+    let reason = parsed["reason"].as_str().unwrap();
+    assert!(reason.contains("Demo"), "{reason}");
+    assert!(reason.contains("#1"), "{reason}");
+    assert!(reason.contains("trail add"), "{reason}");
+
+    // Bad JSON degrades cleanly to silent even with an explicit event override.
+    assert!(
+        execute_hook(
+            &conn,
+            &folder.0,
+            Some(&state.0),
+            Some(HookEvent::Stop),
+            &mut b"not json".as_slice(),
+        )
+        .is_none()
+    );
+
+    // Explicit PascalCase and kebab-case event names both parse cleanly.
+    for arg in ["session-start", "SessionStart", "stop", "Stop"] {
+        assert!(parse(&["hook", arg]).is_ok(), "failed to parse {arg}");
+    }
+
+    // Null stop_hook_active deserializes cleanly without failing.
+    let null_active = serde_json::json!({
+        "session_id": "sess-null",
+        "cwd": folder.0,
+        "hook_event_name": "Stop",
+        "stop_hook_active": null
+    })
+    .to_string();
+    assert!(
+        execute_hook(
+            &conn,
+            &folder.0,
+            Some(&state.0),
+            None,
+            &mut null_active.as_bytes(),
+        )
+        .is_some()
+    );
+}
+
+#[test]
+fn hooks_subcommands_parse_and_print_valid_json() {
+    for args in [
+        &["hooks", "install"][..],
+        &["hooks", "install", "claude"],
+        &["hooks", "install", "codex"],
+        &["hooks", "uninstall"],
+        &["hooks", "uninstall", "claude"],
+        &["hooks", "print"],
+        &["hooks", "print", "codex", "--json"],
+    ] {
+        assert!(parse(args).is_ok(), "failed to parse {args:?}");
+    }
+
+    let (raw, had_error) = run_hooks_action(
+        HooksAction::Print {
+            target: HooksTargetArg::All,
+        },
+        true,
+    );
+    assert!(!had_error);
+    let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(
+        parsed["hooks"]["SessionStart"][0]["hooks"][0]["command"],
+        "trail hook"
+    );
+    assert_eq!(
+        parsed["hooks"]["Stop"][0]["hooks"][0]["command"],
+        "trail hook"
+    );
+}

@@ -345,3 +345,91 @@ fn commits_since_scoped_to_subdirectory() {
 
     assert_eq!(commits_since(&repo.path.join("sub"), &first), Some(1));
 }
+
+#[test]
+fn working_tree_snapshot_is_none_outside_repo() {
+    let dir = std::env::temp_dir().join(format!("trail-plain-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+
+    assert_eq!(working_tree_snapshot(&dir), None);
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn working_tree_snapshot_tracks_commits_edits_and_untracked_files() {
+    let repo = TempRepo::new();
+    let empty = working_tree_snapshot(&repo.path).unwrap();
+    assert_eq!(empty.head, None);
+    assert_eq!(empty.dirty_hash, None);
+
+    repo.commit_file("a.txt", "one\n", "first");
+    let clean = working_tree_snapshot(&repo.path).unwrap();
+    assert!(clean.head.is_some());
+    assert_eq!(clean.dirty_hash, None);
+
+    fs::write(repo.path.join("a.txt"), "two\n").unwrap();
+    let edited = working_tree_snapshot(&repo.path).unwrap();
+    assert_eq!(edited.head, clean.head);
+    assert!(edited.dirty_hash.is_some());
+
+    fs::write(repo.path.join("a.txt"), "three\n").unwrap();
+    let edited_again = working_tree_snapshot(&repo.path).unwrap();
+    assert_ne!(edited_again.dirty_hash, edited.dirty_hash);
+
+    fs::write(repo.path.join("a.txt"), "one\n").unwrap();
+    assert_eq!(working_tree_snapshot(&repo.path).unwrap(), clean);
+
+    fs::write(repo.path.join("new.txt"), "hello\n").unwrap();
+    let untracked = working_tree_snapshot(&repo.path).unwrap();
+    assert!(untracked.dirty_hash.is_some());
+
+    fs::write(repo.path.join("new.txt"), "changed\n").unwrap();
+    let untracked_edited = working_tree_snapshot(&repo.path).unwrap();
+    assert_ne!(untracked_edited.dirty_hash, untracked.dirty_hash);
+
+    repo.commit_file("new.txt", "changed\n", "second");
+    let committed = working_tree_snapshot(&repo.path).unwrap();
+    assert_ne!(committed.head, clean.head);
+    assert_eq!(committed.dirty_hash, None);
+}
+
+#[test]
+fn working_tree_snapshot_ignores_changes_outside_subdirectory() {
+    let repo = TempRepo::new();
+    fs::create_dir_all(repo.path.join("sub")).unwrap();
+    repo.commit_file("sub/a.txt", "a\n", "init");
+
+    let before = working_tree_snapshot(&repo.path.join("sub")).unwrap();
+    repo.commit_file("outside.txt", "x\n", "outside commit");
+    fs::write(repo.path.join("outside.txt"), "y\n").unwrap();
+    fs::write(repo.path.join("outside_new.txt"), "z\n").unwrap();
+
+    let after = working_tree_snapshot(&repo.path.join("sub")).unwrap();
+    assert_eq!(after, before);
+}
+
+#[test]
+fn working_tree_snapshot_ignores_show_untracked_no_and_tracks_binary_edits() {
+    let repo = TempRepo::new();
+    repo.run(&["config", "status.showUntrackedFiles", "no"]);
+    fs::write(repo.path.join("bin.dat"), [0u8, 1, 2, 3]).unwrap();
+    repo.run(&["add", "bin.dat"]);
+    repo.run(&["commit", "-q", "-m", "binary"]);
+
+    let clean = working_tree_snapshot(&repo.path).unwrap();
+    assert_eq!(clean.dirty_hash, None);
+
+    fs::write(repo.path.join("bin.dat"), [0u8, 9, 2, 3]).unwrap();
+    let bin1 = working_tree_snapshot(&repo.path).unwrap();
+    assert!(bin1.dirty_hash.is_some());
+
+    fs::write(repo.path.join("bin.dat"), [0u8, 9, 8, 7]).unwrap();
+    let bin2 = working_tree_snapshot(&repo.path).unwrap();
+    assert_ne!(bin2.dirty_hash, bin1.dirty_hash);
+
+    repo.run(&["checkout", "--", "bin.dat"]);
+    fs::write(repo.path.join("untracked.txt"), "hi").unwrap();
+    let untracked = working_tree_snapshot(&repo.path).unwrap();
+    assert!(untracked.dirty_hash.is_some());
+}
