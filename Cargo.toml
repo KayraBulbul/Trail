@@ -1,10 +1,25 @@
 [package]
-name = "Trail"
-version = "1.2.0"
+name = "trail-cli"
+version = "1.2.1"
 edition = "2024"
 description = "A shared log of where you left off on each project, for you and your AI coding agents"
+readme = "README.md"
 license = "MIT"
+homepage = "https://github.com/KayraBulbul/Trail"
 repository = "https://github.com/KayraBulbul/Trail"
+keywords = ["cli", "tui", "ai", "agents", "notes"]
+categories = ["command-line-utilities", "development-tools"]
+exclude = [
+    ".github/",
+    ".claude/",
+    "assets/",
+    "icon/",
+    "packaging/",
+    "CLAUDE.md",
+    "CONTRIBUTING.md",
+    "install.sh",
+    "install.ps1",
+]
 
 [dependencies]
 chrono = {version = "0.4.45", features = ["serde"] }

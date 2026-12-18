@@ -1,0 +1,276 @@
+name: Publish packages
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Published release tag (for example: v1.2.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
+    runs-on: ubuntu-22.04
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - name: Validate release tag and state
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Release tag '$RELEASE_TAG' must match vX.Y.Z"
+            exit 1
+          fi
+
+          meta="$(gh release view "$RELEASE_TAG" --json isDraft,isPrerelease)"
+          is_draft="$(printf '%s' "$meta" | jq -r '.isDraft')"
+          is_pre="$(printf '%s' "$meta" | jq -r '.isPrerelease')"
+          if [ "$is_draft" != "false" ]; then
+            echo "::error::Release $RELEASE_TAG is still a draft. Publish it first."
+            exit 1
+          fi
+          if [ "$is_pre" != "false" ]; then
+            echo "::error::Release $RELEASE_TAG is a prerelease and will not be published to package registries."
+            exit 1
+          fi
+
+          echo "tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${RELEASE_TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ steps.check.outputs.tag }}
+
+      - name: Verify Cargo.toml matches tag
+        env:
+          EXPECTED_VERSION: ${{ steps.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          actual="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')"
+          if [ "$actual" != "$EXPECTED_VERSION" ]; then
+            echo "::error::Tag v${EXPECTED_VERSION} does not match Cargo.toml version ${actual}"
+            exit 1
+          fi
+
+  publish-crates:
+    needs: validate
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Check secret
+        id: secret
+        env:
+          TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          if [ -z "$TOKEN" ]; then
+            echo "Skipping crates.io publish: CARGO_REGISTRY_TOKEN is not set."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v7
+        if: steps.secret.outputs.enabled == 'true'
+        with:
+          ref: refs/tags/${{ needs.validate.outputs.tag }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.secret.outputs.enabled == 'true'
+
+      - name: Publish trail-cli to crates.io
+        if: steps.secret.outputs.enabled == 'true'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          status="$(curl -sS -o /dev/null -w "%{http_code}" \
+            -H "User-Agent: trail-release (https://github.com/KayraBulbul/Trail)" \
+            "https://crates.io/api/v1/crates/trail-cli/${VERSION}")"
+          if [ "$status" = "200" ]; then
+            echo "trail-cli ${VERSION} is already on crates.io."
+            exit 0
+          fi
+
+          cargo publish --locked
+
+  publish-homebrew:
+    needs: validate
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Check secret
+        id: secret
+        env:
+          TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [ -z "$TOKEN" ]; then
+            echo "Skipping Homebrew tap update: HOMEBREW_TAP_TOKEN is not set."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v7
+        if: steps.secret.outputs.enabled == 'true'
+        with:
+          ref: refs/tags/${{ needs.validate.outputs.tag }}
+          path: trail
+
+      - uses: actions/checkout@v7
+        if: steps.secret.outputs.enabled == 'true'
+        with:
+          repository: KayraBulbul/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: homebrew-tap
+
+      - name: Download release checksums and render formula
+        if: steps.secret.outputs.enabled == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          gh release download "$RELEASE_TAG" -p SHA256SUMS.txt -D /tmp/release-sums
+
+          sha_for() {
+            awk -v name="$1" '{ f=$2; sub(/^\*/, "", f); if (f == name) { print $1; exit } }' /tmp/release-sums/SHA256SUMS.txt
+          }
+
+          sha_macos_arm="$(sha_for trail-macos-aarch64.tar.gz)"
+          sha_macos_x64="$(sha_for trail-macos-x86_64.tar.gz)"
+          sha_linux_x64="$(sha_for trail-linux-x86_64.tar.gz)"
+
+          for val in "$sha_macos_arm" "$sha_macos_x64" "$sha_linux_x64"; do
+            if [ -z "$val" ]; then
+              echo "::error::Missing checksum in SHA256SUMS.txt"
+              exit 1
+            fi
+          done
+
+          mkdir -p homebrew-tap/Formula
+          VERSION="$VERSION" \
+          SHA256_MACOS_AARCH64="$sha_macos_arm" \
+          SHA256_MACOS_X86_64="$sha_macos_x64" \
+          SHA256_LINUX_X86_64="$sha_linux_x64" \
+          python3 - <<'PY'
+          import os
+          with open("trail/packaging/homebrew/trail.rb.tmpl", "r", encoding="utf-8") as f:
+              text = f.read()
+          for key in ("VERSION", "SHA256_MACOS_AARCH64", "SHA256_MACOS_X86_64", "SHA256_LINUX_X86_64"):
+              text = text.replace("{{" + key + "}}", os.environ[key])
+          with open("homebrew-tap/Formula/trail.rb", "w", encoding="utf-8") as f:
+              f.write(text)
+          PY
+
+      - name: Commit and push formula
+        if: steps.secret.outputs.enabled == 'true'
+        working-directory: homebrew-tap
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/trail.rb
+          if git diff --cached --quiet; then
+            echo "Homebrew formula is already up to date."
+            exit 0
+          fi
+          git commit -m "trail ${VERSION}"
+          git push
+
+  publish-aur:
+    needs: validate
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Check secret
+        id: secret
+        env:
+          KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          if [ -z "$KEY" ]; then
+            echo "Skipping AUR publish: AUR_SSH_PRIVATE_KEY is not set."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v7
+        if: steps.secret.outputs.enabled == 'true'
+        with:
+          ref: refs/tags/${{ needs.validate.outputs.tag }}
+          path: trail
+
+      - name: Configure AUR SSH and update trail-bin
+        if: steps.secret.outputs.enabled == 'true'
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          AUR_GIT_NAME: ${{ vars.AUR_GIT_NAME || 'Kayra Bulbul' }}
+          AUR_GIT_EMAIL: ${{ vars.AUR_GIT_EMAIL || '41898282+github-actions[bot]@users.noreply.github.com' }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          gh release download "$RELEASE_TAG" -p SHA256SUMS.txt -D /tmp/release-sums
+
+          sha_linux_x64="$(awk '{ f=$2; sub(/^\*/, "", f); if (f == "trail-linux-x86_64.tar.gz") { print $1; exit } }' /tmp/release-sums/SHA256SUMS.txt)"
+          sha_license="$(sha256sum trail/LICENSE | awk '{ print $1 }')"
+
+          if [ -z "$sha_linux_x64" ] || [ -z "$sha_license" ]; then
+            echo "::error::Missing checksum for Linux tarball or LICENSE"
+            exit 1
+          fi
+
+          umask 077
+          mkdir -p "$HOME/.ssh"
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > "$HOME/.ssh/aur"
+          chmod 600 "$HOME/.ssh/aur"
+          cat > "$HOME/.ssh/known_hosts" <<'EOF'
+          aur.archlinux.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEuBKrPzbawxA/k2g6NcyV5jmqwJ2s+zpgZGZ7tpLIcN
+          EOF
+
+          export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/aur -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$HOME/.ssh/known_hosts"
+          git clone ssh://aur@aur.archlinux.org/trail-bin.git aur-repo
+
+          VERSION="$VERSION" \
+          SHA256_LINUX_X86_64="$sha_linux_x64" \
+          SHA256_LICENSE="$sha_license" \
+          python3 - <<'PY'
+          import os
+          for tmpl, out in (
+              ("trail/packaging/aur/PKGBUILD.tmpl", "aur-repo/PKGBUILD"),
+              ("trail/packaging/aur/.SRCINFO.tmpl", "aur-repo/.SRCINFO"),
+          ):
+              with open(tmpl, "r", encoding="utf-8") as f:
+                  text = f.read()
+              for key in ("VERSION", "SHA256_LINUX_X86_64", "SHA256_LICENSE"):
+                  text = text.replace("{{" + key + "}}", os.environ[key])
+              with open(out, "w", encoding="utf-8") as f:
+                  f.write(text)
+          PY
+
+          cd aur-repo
+          git config user.name "$AUR_GIT_NAME"
+          git config user.email "$AUR_GIT_EMAIL"
+          git add PKGBUILD .SRCINFO
+          if git diff --cached --quiet; then
+            echo "AUR trail-bin is already up to date."
+            exit 0
+          fi
+          git commit -m "Update trail-bin to ${VERSION}"
+          git push origin HEAD:refs/heads/master

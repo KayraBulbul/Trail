@@ -3,29 +3,6 @@
 version = 4
 
 [[package]]
-name = "Trail"
-version = "1.2.0"
-dependencies = [
- "chrono",
- "clap",
- "crossterm",
- "dirs",
- "dunce",
- "flate2",
- "ratatui",
- "rusqlite",
- "self-replace",
- "semver",
- "serde",
- "serde_json",
- "sha2 0.11.0",
- "tar",
- "ureq",
- "uuid",
- "zip",
-]
-
-[[package]]
 name = "adler2"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2236,6 +2213,29 @@ checksum = "b1e27c91459209c2986af3dcf603a5a74a4368754ce37414f59acc971167f643"
 dependencies = [
  "displaydoc",
  "zerovec",
+]
+
+[[package]]
+name = "trail-cli"
+version = "1.2.1"
+dependencies = [
+ "chrono",
+ "clap",
+ "crossterm",
+ "dirs",
+ "dunce",
+ "flate2",
+ "ratatui",
+ "rusqlite",
+ "self-replace",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "tar",
+ "ureq",
+ "uuid",
+ "zip",
 ]
 
 [[package]]

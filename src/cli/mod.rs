@@ -197,7 +197,7 @@ pub struct Target {
 pub fn print_version() {
     println!("Trail Version: {}", env!("CARGO_PKG_VERSION"));
     if let Ok(Some(latest)) = update::updater::cached_update() {
-        println!("Update available: v{latest}. Run `trail update` to install it.");
+        println!("{}", update::updater::update_available_line(&latest));
     }
 }
 
@@ -207,6 +207,10 @@ pub const AGENTS_SNIPPET: &str = include_str!("agents.md");
 pub fn run(command: Command, json: bool) -> Result<ExitCode, Box<dyn std::error::Error>> {
     match command {
         Command::Update => {
+            if let Some(pm) = update::updater::current_package_manager() {
+                println!("{}", pm.self_update_message());
+                return Ok(ExitCode::SUCCESS);
+            }
             match update::updater::check_update()
                 .map_err(|error| format!("Couldn't check for updates: {error}"))?
             {
@@ -261,7 +265,7 @@ pub fn run(command: Command, json: bool) -> Result<ExitCode, Box<dyn std::error:
                 Ok(output) => {
                     println!("{output}");
                     if !json && let Ok(Some(latest)) = update::updater::cached_update() {
-                        eprintln!("Update available: v{latest}. Run `trail update` to install it.");
+                        eprintln!("{}", update::updater::update_available_line(&latest));
                     }
                     Ok(ExitCode::SUCCESS)
                 }

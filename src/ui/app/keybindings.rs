@@ -87,7 +87,7 @@ impl App {
 
             if self.show_update_popup {
                 match key_event.code {
-                    KeyCode::Char('i') => {
+                    KeyCode::Char('i') if updater::current_package_manager().is_none() => {
                         self.show_update_popup = false;
                         self.install_on_exit = true;
                         self.exit = true;
