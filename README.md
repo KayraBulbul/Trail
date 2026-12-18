@@ -4,6 +4,8 @@ Trail keeps a log of where you left off on each of your projects: what you did, 
 
 Your AI coding agents (Claude Code, Codex, ...) read and write the same log from the command line. Switch from one agent to another, or come back to a project after a week, and the context is already there. No re-explaining, no ever-growing markdown file. You read the history in a terminal UI, one place for all your projects.
 
+![Claude Code logging an update via Trail's Stop hook, Codex picking it up via SessionStart, and the Trail TUI](assets/demo.gif)
+
 ## Install
 
 Homebrew (macOS and Linux x86_64):
