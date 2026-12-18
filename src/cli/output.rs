@@ -180,6 +180,27 @@ pub fn init(init: &Init) -> String {
     text
 }
 
+pub fn hook_session_context(status: &Status) -> String {
+    format!(
+        "Trail project context:\n\n{}\n\nWhen you finish making changes, record what you did with `trail add --title \"<short title>\" --body \"<what you did>\" --next \"<what to do next>\"` (or `trail_add` via MCP). Close finished plan items with `--done <id>`.",
+        self::status(status)
+    )
+}
+
+pub fn hook_block_reason(project_name: &str, open_plan_ids: &[i64]) -> String {
+    let mut reason = format!(
+        "You made changes in {project_name} without recording a Trail update. Run `trail add --title \"<short title>\" --body \"<what you did>\" --next \"<what to do next>\"` (or call `trail_add` via MCP) before finishing."
+    );
+    if !open_plan_ids.is_empty() {
+        let ids: Vec<String> = open_plan_ids.iter().map(|id| format!("#{id}")).collect();
+        reason.push_str(&format!(
+            " Open plan items: {} (pass `--done <id>` for any you finished).",
+            ids.join(", ")
+        ));
+    }
+    reason
+}
+
 /// `main · 2 files changed · last commit 3h ago`, matching the TUI's summary line.
 fn git_line(git: &GitStatus) -> String {
     let mut parts = vec![git.branch.clone().unwrap_or("detached HEAD".to_string())];

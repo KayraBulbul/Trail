@@ -5,12 +5,13 @@ use std::{
     process::ExitCode,
 };
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use rusqlite::Connection;
 use serde::Serialize;
 
 use crate::{
     core::{
+        hook::{self, HookEvent, HookPayload, HookResult},
         plan::{PlanEdit, edit_plan, plan},
         project::{CoreError, init_project, list_projects, resolve_project},
         status,
@@ -92,10 +93,33 @@ pub enum Command {
     },
     /// Print instructions to paste into an AGENTS.md or CLAUDE.md.
     Agents,
+    /// Handle a Claude Code or Codex lifecycle hook (reads hook JSON from stdin).
+    Hook {
+        /// Event name override when not present in the stdin JSON.
+        #[arg(value_enum, ignore_case = true)]
+        event: Option<HookEventArg>,
+    },
     /// Run an MCP server on stdin/stdout, for AI agents that support MCP.
     Mcp,
     /// Install the latest version.
     Update,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum HookEventArg {
+    #[value(alias = "SessionStart")]
+    SessionStart,
+    #[value(alias = "Stop")]
+    Stop,
+}
+
+impl From<HookEventArg> for HookEvent {
+    fn from(arg: HookEventArg) -> Self {
+        match arg {
+            HookEventArg::SessionStart => HookEvent::SessionStart,
+            HookEventArg::Stop => HookEvent::Stop,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -148,6 +172,24 @@ pub fn run(command: Command, json: bool) -> Result<ExitCode, Box<dyn std::error:
         }
         Command::Agents => {
             print!("{AGENTS_SNIPPET}");
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Hook { event } => {
+            let Ok(conn) = sqlite::create_database() else {
+                return Ok(ExitCode::SUCCESS);
+            };
+            let Ok(cwd) = env::current_dir() else {
+                return Ok(ExitCode::SUCCESS);
+            };
+            if let Some(text) = execute_hook(
+                &conn,
+                &cwd,
+                hook::default_state_dir().as_deref(),
+                event.map(Into::into),
+                &mut io::stdin().lock(),
+            ) {
+                println!("{text}");
+            }
             Ok(ExitCode::SUCCESS)
         }
         Command::Mcp => {
@@ -278,10 +320,49 @@ fn execute(
                 output::init(&init)
             }
         }
-        Command::Update | Command::Agents | Command::Mcp => {
+        Command::Update | Command::Agents | Command::Hook { .. } | Command::Mcp => {
             unreachable!("handled in run, not a one-shot command")
         }
     })
+}
+
+#[derive(Serialize)]
+struct HookBlockOutput {
+    decision: &'static str,
+    reason: String,
+}
+
+fn execute_hook(
+    conn: &Connection,
+    cwd: &Path,
+    state_dir: Option<&Path>,
+    event: Option<HookEvent>,
+    stdin: &mut impl Read,
+) -> Option<String> {
+    let mut raw = Vec::new();
+    if stdin.read_to_end(&mut raw).is_err() {
+        return None;
+    }
+    let payload: HookPayload = if raw.iter().all(u8::is_ascii_whitespace) {
+        HookPayload::default()
+    } else {
+        serde_json::from_slice(&raw).ok()?
+    };
+
+    match hook::handle_hook(conn, cwd, state_dir, event, &payload) {
+        HookResult::Silent => None,
+        HookResult::SessionContext(status) => Some(output::hook_session_context(&status)),
+        HookResult::Block {
+            project_name,
+            open_plan_ids,
+        } => {
+            let body = HookBlockOutput {
+                decision: "block",
+                reason: output::hook_block_reason(&project_name, &open_plan_ids),
+            };
+            Some(serde_json::to_string(&body).expect("hook block output always serializes"))
+        }
+    }
 }
 
 fn to_json(value: &impl Serialize) -> String {

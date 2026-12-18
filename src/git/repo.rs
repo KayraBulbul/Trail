@@ -1,5 +1,11 @@
 use chrono::{DateTime, Utc};
-use std::{fmt, io, path::Path, process::Command};
+use sha2::{Digest, Sha256};
+use std::{
+    fmt, fs,
+    io::{self, Read},
+    path::Path,
+    process::Command,
+};
 
 pub const COMMIT_LIMIT: usize = 50;
 pub const DIFF_LINE_LIMIT: usize = 5000;
@@ -45,6 +51,15 @@ pub struct Diff {
     pub truncated: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkingTreeSnapshot {
+    /// Full sha of the latest commit touching this folder, if any.
+    pub head: Option<String>,
+    /// SHA-256 of uncommitted status, diffs, and untracked files under this folder,
+    /// or `None` when the working tree is clean.
+    pub dirty_hash: Option<String>,
+}
+
 #[derive(Debug)]
 pub enum GitError {
     NotInstalled,
@@ -63,22 +78,7 @@ impl fmt::Display for GitError {
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<String, GitError> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .map_err(|error| match error.kind() {
-            io::ErrorKind::NotFound => GitError::NotInstalled,
-            _ => GitError::Io(error),
-        })?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(GitError::Failed(stderr));
-    }
-
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    git_bytes(dir, args).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Returns `None` if git isn't installed, `dir` doesn't exist, or `dir` isn't
@@ -266,6 +266,148 @@ pub fn commits_since(dir: &Path, sha: &str) -> Option<usize> {
         .trim()
         .parse::<usize>()
         .ok()
+}
+
+/// Cap per-file reads when hashing untracked files so huge binaries never stall a hook.
+const UNTRACKED_HASH_LIMIT: u64 = 64 * 1024;
+
+/// Captures the latest commit and a hash of uncommitted changes under `dir`.
+/// Returns `None` if `dir` is not inside a git repository.
+pub fn working_tree_snapshot(dir: &Path) -> Option<WorkingTreeSnapshot> {
+    detect(dir)?;
+
+    let head = git_bytes(dir, &["log", "-1", "--format=%H", "--", "."])
+        .ok()
+        .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_string())
+        .filter(|sha| !sha.is_empty());
+
+    let status = git_bytes(
+        dir,
+        &["status", "--porcelain=v1", "-z", "-unormal", "--", "."],
+    )
+    .ok()?;
+    if status.is_empty() {
+        return Some(WorkingTreeSnapshot {
+            head,
+            dirty_hash: None,
+        });
+    }
+
+    let mut hasher = Sha256::new();
+    hash_chunk(&mut hasher, b"status", &status);
+
+    let staged = git_bytes(
+        dir,
+        &[
+            "diff",
+            "--cached",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--binary",
+            "--",
+            ".",
+        ],
+    )
+    .ok()?;
+    hash_chunk(&mut hasher, b"diff-cached", &staged);
+
+    let unstaged = git_bytes(
+        dir,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--binary",
+            "--",
+            ".",
+        ],
+    )
+    .ok()?;
+    hash_chunk(&mut hasher, b"diff-worktree", &unstaged);
+
+    let untracked = git_bytes(
+        dir,
+        &[
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "--",
+            ".",
+        ],
+    )
+    .ok()?;
+    let mut entries: Vec<&[u8]> = untracked
+        .split(|&b| b == 0)
+        .filter(|entry| !entry.is_empty())
+        .collect();
+    entries.sort_unstable();
+    for entry in entries {
+        hash_chunk(&mut hasher, b"untracked-name", entry);
+        if let Ok(rel) = std::str::from_utf8(entry) {
+            let path = dir.join(rel);
+            if let Ok(meta) = fs::symlink_metadata(&path) {
+                let file_type = meta.file_type();
+                if file_type.is_symlink() {
+                    if let Ok(target) = fs::read_link(&path) {
+                        hash_chunk(
+                            &mut hasher,
+                            b"untracked-symlink",
+                            target.as_os_str().as_encoded_bytes(),
+                        );
+                    }
+                } else if file_type.is_file() {
+                    hash_chunk(&mut hasher, b"untracked-len", &meta.len().to_le_bytes());
+                    if let Ok(file) = fs::File::open(&path) {
+                        let mut buf = Vec::new();
+                        let _ = file.take(UNTRACKED_HASH_LIMIT).read_to_end(&mut buf);
+                        hash_chunk(&mut hasher, b"untracked-bytes", &buf);
+                    }
+                } else {
+                    // Never open FIFOs, sockets, or device nodes.
+                    hash_chunk(&mut hasher, b"untracked-special", b"1");
+                }
+            }
+        }
+    }
+
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use fmt::Write;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+
+    Some(WorkingTreeSnapshot {
+        head,
+        dirty_hash: Some(hex),
+    })
+}
+
+fn git_bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>, GitError> {
+    let output = Command::new("git")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .map_err(|error| match error.kind() {
+            io::ErrorKind::NotFound => GitError::NotInstalled,
+            _ => GitError::Io(error),
+        })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(GitError::Failed(stderr));
+    }
+
+    Ok(output.stdout)
+}
+
+fn hash_chunk(hasher: &mut Sha256, label: &[u8], data: &[u8]) {
+    hasher.update(label);
+    hasher.update((data.len() as u64).to_le_bytes());
+    hasher.update(data);
 }
 
 #[cfg(test)]
