@@ -20,11 +20,7 @@ Cargo (crates.io):
 cargo install trail-cli
 ```
 
-Arch Linux (AUR):
-
-```sh
-yay -S trail-bin
-```
+Arch Linux (AUR): coming soon (blocked on AUR new-account registration).
 
 Install script (Linux / macOS):
 
@@ -38,7 +34,7 @@ Windows (PowerShell):
 irm https://raw.githubusercontent.com/KayraBulbul/Trail/main/install.ps1 | iex
 ```
 
-The install scripts download the latest release and check it against the release's SHA256 checksums before installing. Run `trail update` to update direct installs later (`brew upgrade trail`, `cargo install trail-cli`, or your AUR helper for package-manager installs). The TUI also lets you know when a new version is out.
+The install scripts download the latest release and check it against the release's SHA256 checksums before installing. Run `trail update` to update direct installs later (`brew upgrade trail` or `cargo install trail-cli` for package-manager installs). The TUI also lets you know when a new version is out.
 
 ## Getting started
 
@@ -179,7 +175,7 @@ Everything is stored locally in a single SQLite database. Nothing is sent anywhe
 | macOS | `~/Library/Application Support/trail/trail.db` |
 | Windows | `%LOCALAPPDATA%\trail\trail.db` |
 
-To uninstall, remove Trail with the package manager you used (`brew uninstall trail`, `cargo uninstall trail-cli`, or `sudo pacman -R trail-bin`) or delete the `trail` binary (`~/.local/bin/trail` on Linux and macOS, `%LOCALAPPDATA%\Programs\trail` on Windows). If you want to remove your data too, delete the `trail` folder above.
+To uninstall, remove Trail with the package manager you used (`brew uninstall trail` or `cargo uninstall trail-cli`) or delete the `trail` binary (`~/.local/bin/trail` on Linux and macOS, `%LOCALAPPDATA%\Programs\trail` on Windows). If you want to remove your data too, delete the `trail` folder above.
 
 ## Contributing
 
