@@ -257,7 +257,7 @@ fn column_width<'a>(values: impl Iterator<Item = &'a str>) -> usize {
 }
 
 /// Shortens paths under the home folder to `~/...`.
-fn tilde(directory: &str) -> String {
+pub(super) fn tilde(directory: &str) -> String {
     let path = Path::new(directory);
     match dirs::home_dir().and_then(|home| path.strip_prefix(home).ok().map(Path::to_path_buf)) {
         Some(rest) if rest.as_os_str().is_empty() => "~".to_string(),

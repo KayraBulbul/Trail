@@ -421,3 +421,35 @@ fn hook_command_formats_session_start_and_stop_block_json() {
         .is_some()
     );
 }
+
+#[test]
+fn hooks_subcommands_parse_and_print_valid_json() {
+    for args in [
+        &["hooks", "install"][..],
+        &["hooks", "install", "claude"],
+        &["hooks", "install", "codex"],
+        &["hooks", "uninstall"],
+        &["hooks", "uninstall", "claude"],
+        &["hooks", "print"],
+        &["hooks", "print", "codex", "--json"],
+    ] {
+        assert!(parse(args).is_ok(), "failed to parse {args:?}");
+    }
+
+    let (raw, had_error) = run_hooks_action(
+        HooksAction::Print {
+            target: HooksTargetArg::All,
+        },
+        true,
+    );
+    assert!(!had_error);
+    let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(
+        parsed["hooks"]["SessionStart"][0]["hooks"][0]["command"],
+        "trail hook"
+    );
+    assert_eq!(
+        parsed["hooks"]["Stop"][0]["hooks"][0]["command"],
+        "trail hook"
+    );
+}

@@ -58,13 +58,16 @@ Mouse support captures clicks, so to select text in the terminal, hold `Shift` w
 
 ## Using Trail with AI agents
 
-Agents forget everything between sessions. Add Trail's instructions to your project's `AGENTS.md` or `CLAUDE.md`, and the agent will check `trail status` when it starts, work from the plan, and record an update when it finishes, marking the plan items it finished:
+Agents forget everything between sessions, and instructions in `AGENTS.md` or `CLAUDE.md` get skipped. Install Trail's lifecycle hooks once globally so agents receive project context automatically at startup and get prompted to record an update after making changes:
 
 ```sh
-trail agents >> AGENTS.md
+trail hooks install
 ```
 
-The instructions tell the agent to never edit or delete updates, and to keep the plan to real pieces of work rather than small TODOs. Agents can add, finish and drop plan items, but editing and deleting them stays in the TUI, with you.
+This adds `SessionStart` and `Stop` hooks to Claude Code (`~/.claude/settings.json`) and Codex (`~/.codex/hooks.json`). You can target one agent (`trail hooks install claude` or `trail hooks install codex`), preview the JSON first (`trail hooks print`), or remove them later (`trail hooks uninstall`). In Codex, run `/hooks` once to review and trust the new hooks.
+
+- `SessionStart` prints `trail status` into the agent's context when a session starts.
+- `Stop` checks whether git changes happened in this project during the session without a matching `trail add`. Read-only Q&A turns stay quiet, and the hook exits quietly outside Trail projects.
 
 If the folder isn't a Trail project yet, run `trail init` in it (or add it in the TUI).
 
@@ -88,6 +91,16 @@ args = ["mcp"]
 
 The agent gets six tools: `trail_status`, `trail_log`, `trail_add`, `trail_plan`, `trail_plan_edit` and `trail_projects`. They work like the commands below and return the same JSON as `--json`. There are no tools to create projects or to edit or delete updates and plan items.
 
+### With `AGENTS.md` or `CLAUDE.md`
+
+For agents that do not support hooks, append Trail's short instructions to your project's `AGENTS.md` or `CLAUDE.md`:
+
+```sh
+trail agents >> AGENTS.md
+```
+
+The instructions tell the agent to never edit or delete updates, and to keep the plan to real pieces of work rather than small TODOs. Agents can add, finish and drop plan items, but editing and deleting them stays in the TUI, with you.
+
 ## Command line
 
 The commands below work from a project's folder (or any subfolder).
@@ -102,6 +115,8 @@ The commands below work from a project's folder (or any subfolder).
 | `trail plan done <id>...` / `trail plan drop <id>...` | Mark items done, or drop them |
 | `trail projects` | List all projects |
 | `trail init [--name ...]` | Make the current folder a project (named after the folder by default) |
+| `trail hooks install\|uninstall\|print [claude\|codex]` | Install, remove, or preview Claude Code and Codex lifecycle hooks |
+| `trail hook [session-start\|stop]` | Handle a Claude Code or Codex hook event on stdin |
 | `trail agents` | Print instructions for AI agents |
 | `trail mcp` | Run an MCP server for AI agents (see above) |
 | `trail update` | Install the latest version |

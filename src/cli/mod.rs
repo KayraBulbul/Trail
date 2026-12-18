@@ -21,6 +21,7 @@ use crate::{
     mcp, update,
 };
 
+mod hooks;
 mod output;
 
 /// Trail allows devs to organise their projects and leave themselves notes/updates so they can
@@ -99,10 +100,54 @@ pub enum Command {
         #[arg(value_enum, ignore_case = true)]
         event: Option<HookEventArg>,
     },
+    /// Install, remove, or print Claude Code and Codex hooks.
+    Hooks {
+        #[command(subcommand)]
+        action: HooksAction,
+    },
     /// Run an MCP server on stdin/stdout, for AI agents that support MCP.
     Mcp,
     /// Install the latest version.
     Update,
+}
+
+#[derive(Subcommand)]
+pub enum HooksAction {
+    /// Install Trail hooks into Claude Code and/or Codex user config.
+    Install {
+        /// Which agent to configure. Defaults to both.
+        #[arg(value_enum, default_value_t = HooksTargetArg::All)]
+        target: HooksTargetArg,
+    },
+    /// Remove Trail hooks from Claude Code and/or Codex user config.
+    Uninstall {
+        /// Which agent to remove hooks from. Defaults to both.
+        #[arg(value_enum, default_value_t = HooksTargetArg::All)]
+        target: HooksTargetArg,
+    },
+    /// Print the hook JSON configuration without editing any files.
+    Print {
+        /// Which agent to print config instructions for. Defaults to both.
+        #[arg(value_enum, default_value_t = HooksTargetArg::All)]
+        target: HooksTargetArg,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum HooksTargetArg {
+    All,
+    Claude,
+    Codex,
+}
+
+impl HooksTargetArg {
+    fn targets(self) -> &'static [hooks::HookTarget] {
+        match self {
+            Self::All => &[hooks::HookTarget::Claude, hooks::HookTarget::Codex],
+            Self::Claude => &[hooks::HookTarget::Claude],
+            Self::Codex => &[hooks::HookTarget::Codex],
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -191,6 +236,17 @@ pub fn run(command: Command, json: bool) -> Result<ExitCode, Box<dyn std::error:
                 println!("{text}");
             }
             Ok(ExitCode::SUCCESS)
+        }
+        Command::Hooks { action } => {
+            let (output, had_error) = run_hooks_action(action, json);
+            if !output.is_empty() {
+                println!("{output}");
+            }
+            if had_error {
+                Ok(ExitCode::FAILURE)
+            } else {
+                Ok(ExitCode::SUCCESS)
+            }
         }
         Command::Mcp => {
             let conn = sqlite::create_database()?;
@@ -320,10 +376,178 @@ fn execute(
                 output::init(&init)
             }
         }
-        Command::Update | Command::Agents | Command::Hook { .. } | Command::Mcp => {
+        Command::Update
+        | Command::Agents
+        | Command::Hook { .. }
+        | Command::Hooks { .. }
+        | Command::Mcp => {
             unreachable!("handled in run, not a one-shot command")
         }
     })
+}
+
+#[derive(Serialize)]
+struct HookActionReport {
+    target: &'static str,
+    path: Option<String>,
+    status: &'static str,
+    error: Option<String>,
+}
+
+/// Runs `trail hooks <action>` across every requested target without aborting early on
+/// a single target's failure. Returns `(stdout_text, had_error)`.
+fn run_hooks_action(action: HooksAction, json: bool) -> (String, bool) {
+    match action {
+        HooksAction::Print { target } => {
+            let snippet = hooks::snippet_json();
+            if json {
+                return (snippet, false);
+            }
+            let destinations: Vec<String> = target
+                .targets()
+                .iter()
+                .map(|t| {
+                    let path = t
+                        .config_path()
+                        .map(|p| output::tilde(&p.to_string_lossy()))
+                        .unwrap_or_default();
+                    format!("{} ({path})", t.label())
+                })
+                .collect();
+            let mut out = format!("Add to {}:\n\n{snippet}", destinations.join(" and "));
+            if target.targets().contains(&hooks::HookTarget::Codex) {
+                out.push_str("\n\nIn Codex, run `/hooks` once to review and trust the new hooks.");
+            }
+            (out, false)
+        }
+        HooksAction::Install { target } => {
+            let mut lines = Vec::new();
+            let mut reports = Vec::new();
+            let mut codex_installed = false;
+            let mut had_error = false;
+            for t in target.targets() {
+                match t.config_path() {
+                    Err(err) => {
+                        had_error = true;
+                        lines.push(format!("{}: error: {err}", t.label()));
+                        reports.push(HookActionReport {
+                            target: t.id(),
+                            path: None,
+                            status: "error",
+                            error: Some(err),
+                        });
+                    }
+                    Ok(path) => {
+                        let raw_path = path.to_string_lossy().into_owned();
+                        let display = output::tilde(&raw_path);
+                        match hooks::install_file(&path) {
+                            Ok(hooks::InstallOutcome::Installed) => {
+                                lines.push(format!("{}: installed hooks in {display}", t.label()));
+                                if *t == hooks::HookTarget::Codex {
+                                    codex_installed = true;
+                                }
+                                reports.push(HookActionReport {
+                                    target: t.id(),
+                                    path: Some(raw_path),
+                                    status: "installed",
+                                    error: None,
+                                });
+                            }
+                            Ok(hooks::InstallOutcome::AlreadyInstalled) => {
+                                lines.push(format!(
+                                    "{}: hooks already installed in {display}",
+                                    t.label()
+                                ));
+                                reports.push(HookActionReport {
+                                    target: t.id(),
+                                    path: Some(raw_path),
+                                    status: "already_installed",
+                                    error: None,
+                                });
+                            }
+                            Err(err) => {
+                                had_error = true;
+                                lines.push(format!("{}: error: {err}", t.label()));
+                                reports.push(HookActionReport {
+                                    target: t.id(),
+                                    path: Some(raw_path),
+                                    status: "error",
+                                    error: Some(err),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            if json {
+                return (to_json(&reports), had_error);
+            }
+            if codex_installed {
+                lines.push("In Codex, run `/hooks` once to review and trust the new hooks.".into());
+            }
+            (lines.join("\n"), had_error)
+        }
+        HooksAction::Uninstall { target } => {
+            let mut lines = Vec::new();
+            let mut reports = Vec::new();
+            let mut had_error = false;
+            for t in target.targets() {
+                match t.config_path() {
+                    Err(err) => {
+                        had_error = true;
+                        lines.push(format!("{}: error: {err}", t.label()));
+                        reports.push(HookActionReport {
+                            target: t.id(),
+                            path: None,
+                            status: "error",
+                            error: Some(err),
+                        });
+                    }
+                    Ok(path) => {
+                        let raw_path = path.to_string_lossy().into_owned();
+                        let display = output::tilde(&raw_path);
+                        match hooks::uninstall_file(&path) {
+                            Ok(hooks::UninstallOutcome::Removed) => {
+                                lines.push(format!("{}: removed hooks from {display}", t.label()));
+                                reports.push(HookActionReport {
+                                    target: t.id(),
+                                    path: Some(raw_path),
+                                    status: "removed",
+                                    error: None,
+                                });
+                            }
+                            Ok(hooks::UninstallOutcome::NotInstalled) => {
+                                lines.push(format!(
+                                    "{}: no Trail hooks found in {display}",
+                                    t.label()
+                                ));
+                                reports.push(HookActionReport {
+                                    target: t.id(),
+                                    path: Some(raw_path),
+                                    status: "not_installed",
+                                    error: None,
+                                });
+                            }
+                            Err(err) => {
+                                had_error = true;
+                                lines.push(format!("{}: error: {err}", t.label()));
+                                reports.push(HookActionReport {
+                                    target: t.id(),
+                                    path: Some(raw_path),
+                                    status: "error",
+                                    error: Some(err),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            if json {
+                return (to_json(&reports), had_error);
+            }
+            (lines.join("\n"), had_error)
+        }
+    }
 }
 
 #[derive(Serialize)]
