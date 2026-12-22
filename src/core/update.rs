@@ -60,8 +60,7 @@ pub fn add_update(
     close_items(&tx, done, PlanState::Done, Some(&id))?;
     tx.commit()?;
     let update = sqlite::get_update(conn, &id)?;
-    let info = update_info(update, Path::new(&project.directory));
-    Ok(info)
+    Ok(update_info(update, Path::new(&project.directory)))
 }
 
 #[cfg(test)]

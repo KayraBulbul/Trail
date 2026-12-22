@@ -1,25 +1,32 @@
-use std::{io, path::Path, time::Duration};
+use std::{
+    io,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use crate::types::{
     plan::{PlanItem, PlanState},
     project::{Project, ProjectDraft},
     update::{Update, UpdateDraft},
 };
-use rusqlite::{Connection, OptionalExtension, Result, Row, Transaction, TransactionBehavior};
+use rusqlite::{
+    Connection, OptionalExtension, Params, Result, Row, Transaction, TransactionBehavior,
+};
 use uuid::Uuid;
 
+/// The folder for Trail's database and other local files, created if it's missing.
+pub fn data_dir() -> io::Result<PathBuf> {
+    let Some(dir) = dirs::data_local_dir() else {
+        let message = "Unable to find local data directory.";
+        return Err(io::Error::new(io::ErrorKind::NotFound, message));
+    };
+    let dir = dir.join("trail");
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
 pub fn create_database() -> Result<Connection, Box<dyn std::error::Error>> {
-    let data_dir = dirs::data_local_dir().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            "Unable to find local data directory.",
-        )
-    })?;
-
-    let trail_dir = data_dir.join("trail");
-    std::fs::create_dir_all(&trail_dir)?;
-
-    Ok(open_database(&trail_dir.join("trail.db"))?)
+    Ok(open_database(&data_dir()?.join("trail.db"))?)
 }
 
 /// How long to wait for another Trail process (the TUI or a CLI command) to
@@ -31,24 +38,22 @@ pub fn open_database(path: &Path) -> Result<Connection> {
     let conn = Connection::open(path)?;
     conn.busy_timeout(BUSY_TIMEOUT)?;
     initialize_schema(&conn)?;
-
     Ok(conn)
 }
 
 pub fn initialize_schema(conn: &Connection) -> Result<()> {
-    conn.execute(
+    // `plan_items` (v1.1.0) is a new table rather than new columns, so older
+    // binaries never see it. Its `id` is an integer so agents can type it:
+    // `trail plan done 7`.
+    conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS projects (
             id TEXT PRIMARY KEY,
             name TEXT NOT NULL,
             directory TEXT NOT NULL,
             created_at TEXT DEFAULT (datetime('now')),
             updated_at TEXT DEFAULT (datetime('now'))
-        )",
-        (),
-    )?;
-
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS updates (
+        );
+        CREATE TABLE IF NOT EXISTS updates (
               id TEXT PRIMARY KEY,
               project_id TEXT,
               title TEXT NOT NULL,
@@ -57,14 +62,8 @@ pub fn initialize_schema(conn: &Connection) -> Result<()> {
               created_at TEXT DEFAULT (datetime('now')),
               updated_at TEXT DEFAULT (datetime('now')),
               FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
-        )",
-        (),
-    )?;
-
-    // v1.1.0: a new table rather than new columns, so older binaries never see it.
-    // `id` is an integer so agents can type it: `trail plan done 7`.
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS plan_items (
+        );
+        CREATE TABLE IF NOT EXISTS plan_items (
               id INTEGER PRIMARY KEY,
               project_id TEXT NOT NULL,
               text TEXT NOT NULL,
@@ -75,8 +74,7 @@ pub fn initialize_schema(conn: &Connection) -> Result<()> {
               closed_by_update TEXT,
               FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE,
               FOREIGN KEY(closed_by_update) REFERENCES updates(id) ON DELETE SET NULL
-        )",
-        (),
+        );",
     )?;
 
     migrate(conn)?;
@@ -113,12 +111,10 @@ fn migrate(conn: &Connection) -> Result<()> {
 
 pub fn insert_project(conn: &Connection, project: &ProjectDraft) -> Result<String> {
     let uuid = Uuid::new_v4().to_string();
-
     conn.execute(
         "INSERT INTO projects (id, name, directory) VALUES (?1, ?2, ?3)",
         (&uuid, &project.name, &project.directory),
     )?;
-
     Ok(uuid)
 }
 
@@ -128,8 +124,7 @@ pub fn get_projects(conn: &Connection) -> Result<Vec<Project>> {
               FROM projects
               ORDER BY updated_at DESC, id ASC",
     )?;
-
-    let project_iter = stmt.query_map([], |row| {
+    stmt.query_map([], |row| {
         Ok(Project {
             id: row.get(0)?,
             name: row.get(1)?,
@@ -137,15 +132,21 @@ pub fn get_projects(conn: &Connection) -> Result<Vec<Project>> {
             created_at: row.get(3)?,
             updated_at: row.get(4)?,
         })
-    })?;
+    })?
+    .collect()
+}
 
-    project_iter.collect()
+/// Runs a statement that changes one row, failing if there's no such row.
+fn change_row(conn: &Connection, sql: &str, params: impl Params) -> Result<()> {
+    match conn.execute(sql, params)? {
+        0 => Err(rusqlite::Error::QueryReturnedNoRows),
+        _ => Ok(()),
+    }
 }
 
 /// Also deletes the project's updates and plan items (`ON DELETE CASCADE`).
 pub fn delete_project(conn: &Connection, project_id: &str) -> Result<()> {
     conn.execute("DELETE FROM projects WHERE id = ?1", [project_id])?;
-
     Ok(())
 }
 
@@ -158,7 +159,6 @@ pub fn write_transaction(conn: &Connection) -> Result<Transaction<'_>> {
 
 pub fn insert_update(conn: &Connection, update: &UpdateDraft) -> Result<String> {
     let uuid = Uuid::new_v4().to_string();
-
     conn.execute(
         "INSERT INTO updates (id, project_id, title, body, next, branch, commit_sha)
               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -172,76 +172,70 @@ pub fn insert_update(conn: &Connection, update: &UpdateDraft) -> Result<String> 
             &update.commit_sha,
         ),
     )?;
-
     Ok(uuid)
 }
 
+const UPDATE_COLUMNS: &str =
+    "id, project_id, title, body, next, created_at, updated_at, branch, commit_sha";
+
+fn update(row: &Row) -> Result<Update> {
+    Ok(Update {
+        id: row.get(0)?,
+        project_id: row.get(1)?,
+        title: row.get(2)?,
+        body: row.get(3)?,
+        next: row.get(4)?,
+        created_at: row.get(5)?,
+        updated_at: row.get(6)?,
+        branch: row.get(7)?,
+        commit_sha: row.get(8)?,
+    })
+}
+
+/// Every update of the project, newest first.
 pub fn get_updates(conn: &Connection, project_id: &str) -> Result<Vec<Update>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, project_id, title, body, next, created_at, updated_at, branch, commit_sha
-              FROM updates
+    get_recent_updates(conn, project_id, usize::MAX)
+}
+
+/// The project's `limit` newest updates, so a caller after the latest one
+/// doesn't load them all.
+pub fn get_recent_updates(
+    conn: &Connection,
+    project_id: &str,
+    limit: usize,
+) -> Result<Vec<Update>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {UPDATE_COLUMNS} FROM updates
               WHERE project_id = ?1
-              ORDER BY updated_at DESC, rowid DESC",
-    )?;
-
-    let update_iter = stmt.query_map([project_id], |row| {
-        Ok(Update {
-            id: row.get(0)?,
-            project_id: row.get(1)?,
-            title: row.get(2)?,
-            body: row.get(3)?,
-            next: row.get(4)?,
-            created_at: row.get(5)?,
-            updated_at: row.get(6)?,
-            branch: row.get(7)?,
-            commit_sha: row.get(8)?,
-        })
-    })?;
-
-    update_iter.collect()
+              ORDER BY updated_at DESC, rowid DESC
+              LIMIT ?2"
+    ))?;
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    stmt.query_map((project_id, limit), update)?.collect()
 }
 
 pub fn get_update(conn: &Connection, update_id: &str) -> Result<Update> {
-    let mut stmt = conn.prepare(
-        "SELECT id, project_id, title, body, next, created_at, updated_at, branch, commit_sha
-         FROM updates WHERE id = ?1",
-    )?;
-    let update = stmt.query_row([update_id], |row| {
-        Ok(Update {
-            id: row.get(0)?,
-            project_id: row.get(1)?,
-            title: row.get(2)?,
-            body: row.get(3)?,
-            next: row.get(4)?,
-            created_at: row.get(5)?,
-            updated_at: row.get(6)?,
-            branch: row.get(7)?,
-            commit_sha: row.get(8)?,
-        })
-    })?;
-
-    Ok(update)
+    conn.query_row(
+        &format!("SELECT {UPDATE_COLUMNS} FROM updates WHERE id = ?1"),
+        [update_id],
+        update,
+    )
 }
 
 pub fn edit_update(conn: &Connection, update: &Update) -> Result<()> {
-    let changed = conn.execute(
+    change_row(
+        conn,
         "UPDATE updates
               SET title = ?1, body = ?2, next = ?3, updated_at = datetime('now')
               WHERE id = ?4",
         (&update.title, &update.body, &update.next, &update.id),
-    )?;
-
-    if changed == 0 {
-        return Err(rusqlite::Error::QueryReturnedNoRows);
-    }
-    Ok(())
+    )
 }
 
 /// Items the update closed stay closed; they just lose the link to it
 /// (`ON DELETE SET NULL`).
 pub fn delete_update(conn: &Connection, update_id: &str) -> Result<()> {
     conn.execute("DELETE FROM updates WHERE id = ?1", [update_id])?;
-
     Ok(())
 }
 
@@ -269,7 +263,6 @@ pub fn insert_plan_item(conn: &Connection, project_id: &str, text: &str) -> Resu
                                FROM plan_items WHERE project_id = ?1))",
         (project_id, text),
     )?;
-
     Ok(conn.last_insert_rowid())
 }
 
@@ -280,7 +273,6 @@ pub fn get_plan_items(conn: &Connection, project_id: &str) -> Result<Vec<PlanIte
               WHERE project_id = ?1
               ORDER BY position ASC, id ASC"
     ))?;
-
     stmt.query_map([project_id], plan_item)?.collect()
 }
 
@@ -302,40 +294,28 @@ pub fn close_plan_item(
     state: PlanState,
     update_id: Option<&str>,
 ) -> Result<()> {
-    let changed = conn.execute(
+    change_row(
+        conn,
         "UPDATE plan_items
               SET state = ?1, closed_at = datetime('now'), closed_by_update = ?2
               WHERE id = ?3 AND state = 'open'",
         (state.as_str(), update_id, id),
-    )?;
-
-    if changed == 0 {
-        return Err(rusqlite::Error::QueryReturnedNoRows);
-    }
-    Ok(())
+    )
 }
 
 pub fn reopen_plan_item(conn: &Connection, id: i64) -> Result<()> {
-    let changed = conn.execute(
+    change_row(
+        conn,
         "UPDATE plan_items
               SET state = 'open', closed_at = NULL, closed_by_update = NULL
               WHERE id = ?1",
         [id],
-    )?;
-
-    if changed == 0 {
-        return Err(rusqlite::Error::QueryReturnedNoRows);
-    }
-    Ok(())
+    )
 }
 
 pub fn edit_plan_item(conn: &Connection, id: i64, text: &str) -> Result<()> {
-    let changed = conn.execute("UPDATE plan_items SET text = ?1 WHERE id = ?2", (text, id))?;
-
-    if changed == 0 {
-        return Err(rusqlite::Error::QueryReturnedNoRows);
-    }
-    Ok(())
+    let sql = "UPDATE plan_items SET text = ?1 WHERE id = ?2";
+    change_row(conn, sql, (text, id))
 }
 
 /// Swaps two items' places in the plan.
@@ -354,7 +334,6 @@ pub fn swap_plan_items(conn: &Connection, first: &PlanItem, second: &PlanItem) -
 
 pub fn delete_plan_item(conn: &Connection, id: i64) -> Result<()> {
     conn.execute("DELETE FROM plan_items WHERE id = ?1", [id])?;
-
     Ok(())
 }
 

@@ -1,6 +1,17 @@
 //! Text formatting shared by the TUI and the CLI, so both describe things the same way.
 
 use chrono::{DateTime, Utc};
+use serde::Serialize;
+
+/// Pretty JSON for `--json` output and MCP results.
+pub fn json(value: &(impl Serialize + ?Sized)) -> String {
+    serde_json::to_string_pretty(value).expect("output types always serialize")
+}
+
+/// Lowercase hex, for printing a hash.
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
 
 pub fn relative_time(time: DateTime<Utc>) -> String {
     let seconds = (Utc::now() - time).num_seconds().max(0);

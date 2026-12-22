@@ -29,113 +29,82 @@ pub fn serve(
         if line.trim().is_empty() {
             continue;
         }
-
-        let message: Value = match serde_json::from_str(&line) {
-            Ok(message) => message,
-            Err(_) => {
-                send(&mut output, &error(Value::Null, -32700, "Parse error"))?;
-                continue;
-            }
-        };
-
-        let Some(id) = message.get("id").cloned() else {
-            continue;
-        };
-
-        let Some(method) = message["method"].as_str() else {
-            send(&mut output, &error(id, -32600, "Invalid request"))?;
-            continue;
-        };
-
-        if method == "initialize" {
-            let protocol_version = message["params"]["protocolVersion"]
-                .as_str()
-                .filter(|version| LEGACY_VERSIONS.contains(version))
-                .unwrap_or(LEGACY_VERSIONS[0]);
-            let response = result(
-                id,
-                json!(
-                    {
-                        "protocolVersion": protocol_version,
-                        "capabilities": {
-                            "tools": {}
-                        },
-                        "serverInfo": {
-                            "name": "trail",
-                            "version": env!("CARGO_PKG_VERSION")
-                        }
-                    }
-                ),
-            );
-            send(&mut output, &response)?;
-            initialized = true;
-            continue;
+        if let Some(reply) = handle(conn, cwd, &line, &mut initialized) {
+            writeln!(output, "{reply}")?;
+            output.flush()?;
         }
-
-        if let Err(reply) = check_version(&message, &id, initialized) {
-            send(&mut output, &reply)?;
-            continue;
-        }
-
-        match method {
-            "server/discover" => {
-                let versions = [MODERN_VERSIONS, LEGACY_VERSIONS].concat();
-                let reply = json!(
-                            {
-                                "supportedVersions": versions,
-                                "capabilities": {
-                                    "tools": {}
-                                },
-                                "_meta": {
-                                "io.modelcontextprotocol/serverInfo": {
-                                    "name": "trail", "version": env!("CARGO_PKG_VERSION")
-                                }
-                            }
-                            }
-                );
-                send(&mut output, &result(id, reply))?;
-            }
-            "ping" => send(&mut output, &result(id, json!({})))?,
-            "tools/list" => send(
-                &mut output,
-                &result(id, json!({"tools": &tools::definitions()})),
-            )?,
-            "tools/call" => {
-                let Some(tool_name) = message["params"]["name"].as_str() else {
-                    send(&mut output, &error(id, -32602, "Missing tool name"))?;
-                    continue;
-                };
-                match tools::call(conn, cwd, tool_name, &message["params"]["arguments"]) {
-                    Some(tool_result) => send(&mut output, &result(id, tool_result))?,
-                    None => send(
-                        &mut output,
-                        &error(id, -32602, &format!("Unknown tool: {tool_name}")),
-                    )?,
-                }
-            }
-            _ => send(&mut output, &error(id, -32601, "Method not found"))?,
-        };
     }
 
     Ok(())
 }
 
-fn send(output: &mut impl Write, reply: &Value) -> io::Result<()> {
-    let reply = serde_json::to_string(reply)?;
-    writeln!(output, "{}", reply)?;
-    output.flush()
+/// The reply to one message, or `None` for a notification, which gets none.
+fn handle(conn: &Connection, cwd: &Path, line: &str, initialized: &mut bool) -> Option<Value> {
+    let Ok(message) = serde_json::from_str::<Value>(line) else {
+        return Some(error(Value::Null, -32700, "Parse error"));
+    };
+    let id = message.get("id")?.clone();
+    let Some(method) = message["method"].as_str() else {
+        return Some(error(id, -32600, "Invalid request"));
+    };
+    let server_info = json!({ "name": "trail", "version": env!("CARGO_PKG_VERSION") });
+
+    if method == "initialize" {
+        let protocol_version = message["params"]["protocolVersion"]
+            .as_str()
+            .filter(|version| LEGACY_VERSIONS.contains(version))
+            .unwrap_or(LEGACY_VERSIONS[0]);
+        *initialized = true;
+        return Some(result(
+            id,
+            json!({
+                "protocolVersion": protocol_version,
+                "capabilities": { "tools": {} },
+                "serverInfo": server_info
+            }),
+        ));
+    }
+
+    if let Err(reply) = check_version(&message, &id, *initialized) {
+        return Some(reply);
+    }
+
+    Some(match method {
+        "server/discover" => {
+            let versions = [MODERN_VERSIONS, LEGACY_VERSIONS].concat();
+            result(
+                id,
+                json!({
+                    "supportedVersions": versions,
+                    "capabilities": { "tools": {} },
+                    "_meta": { "io.modelcontextprotocol/serverInfo": server_info }
+                }),
+            )
+        }
+        "ping" => result(id, json!({})),
+        "tools/list" => result(id, json!({ "tools": tools::definitions() })),
+        "tools/call" => {
+            let Some(tool_name) = message["params"]["name"].as_str() else {
+                return Some(error(id, -32602, "Missing tool name"));
+            };
+            match tools::call(conn, cwd, tool_name, &message["params"]["arguments"]) {
+                Some(tool_result) => result(id, tool_result),
+                None => error(id, -32602, &format!("Unknown tool: {tool_name}")),
+            }
+        }
+        _ => error(id, -32601, "Method not found"),
+    })
 }
 
 fn check_version(message: &Value, id: &Value, initialized: bool) -> Result<(), Value> {
     let meta = &message["params"]["_meta"];
-    let versions = [MODERN_VERSIONS, LEGACY_VERSIONS].concat();
     match meta["io.modelcontextprotocol/protocolVersion"].as_str() {
-        Some(version) if !MODERN_VERSIONS.contains(&version) => Err(error_with_data(
-            id.clone(),
-            -32022,
-            "Unsupported protocol version",
-            json!({ "supported": versions, "requested": version }),
-        )),
+        Some(version) if !MODERN_VERSIONS.contains(&version) => {
+            let supported = [MODERN_VERSIONS, LEGACY_VERSIONS].concat();
+            let mut reply = error(id.clone(), -32022, "Unsupported protocol version");
+            reply["error"]["data"] = json!({ "supported": supported, "requested": version });
+            Err(reply)
+        }
         Some(_) if meta["io.modelcontextprotocol/clientCapabilities"].is_null() => Err(error(
             id.clone(),
             -32602,
@@ -153,40 +122,11 @@ fn check_version(message: &Value, id: &Value, initialized: bool) -> Result<(), V
 
 fn result(id: Value, mut result: Value) -> Value {
     result["resultType"] = json!("complete");
-    json!(
-        {
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": result
-        }
-    )
+    json!({ "jsonrpc": "2.0", "id": id, "result": result })
 }
 
 fn error(id: Value, code: i64, message: &str) -> Value {
-    json!(
-        {
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": {
-                "code": code,
-                "message": message
-            }
-        }
-    )
-}
-
-fn error_with_data(id: Value, code: i64, message: &str, data: Value) -> Value {
-    json!(
-        {
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": {
-                "code": code,
-                "message": message,
-                "data": data
-            }
-        }
-    )
+    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
 }
 
 #[cfg(test)]

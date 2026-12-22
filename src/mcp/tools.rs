@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use rusqlite::Connection;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 use crate::{
@@ -14,6 +14,7 @@ use crate::{
         status,
         update::add_update,
     },
+    format::json as to_json,
     types::project::Project,
 };
 
@@ -198,12 +199,9 @@ pub fn call(conn: &Connection, cwd: &Path, name: &str, arguments: &Value) -> Opt
         _ => return None,
     };
 
-    let (text, is_error) = match result {
-        Ok(text) => (text, false),
-        Err(message) => (message, true),
-    };
+    let is_error = result.is_err();
     Some(json!({
-        "content": [{ "type": "text", "text": text }],
+        "content": [{ "type": "text", "text": result.unwrap_or_else(|message| message) }],
         "isError": is_error,
     }))
 }
@@ -225,10 +223,6 @@ fn run<A: DeserializeOwned>(
 
 fn find(conn: &Connection, cwd: &Path, project: Option<String>) -> Result<Project, CoreError> {
     resolve_project(conn, cwd, project.as_deref())
-}
-
-fn to_json(value: &impl Serialize) -> String {
-    serde_json::to_string_pretty(value).expect("output types always serialize")
 }
 
 /// Like the CLI's error messages, but the hints point at tools and arguments.

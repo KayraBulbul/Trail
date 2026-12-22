@@ -1,7 +1,6 @@
 use std::{
     env::consts::{ARCH, OS},
-    fs,
-    io::{self, Read},
+    fs, io,
     path::{Path, PathBuf},
 };
 
@@ -9,6 +8,8 @@ use chrono::{Local, NaiveDate};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+use crate::{database::sqlite, format};
 
 #[derive(Deserialize)]
 pub struct Release {
@@ -31,6 +32,10 @@ struct LocalData {
 
 static GH_URL: &str = "https://api.github.com/repos/KayraBulbul/Trail/releases/latest";
 
+fn get(url: &str) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+    ureq::get(url).header("User-Agent", "trail").call()
+}
+
 // Called on launch: checks at most once a day and skips the version the user chose to ignore.
 pub fn need_update() -> Result<Option<Release>, Box<dyn std::error::Error>> {
     let (local_data, _) = load_local_data()?;
@@ -51,11 +56,7 @@ pub fn need_update() -> Result<Option<Release>, Box<dyn std::error::Error>> {
 pub fn check_update() -> Result<Option<Release>, Box<dyn std::error::Error>> {
     let (mut local_data, file_path) = load_local_data()?;
 
-    let release = ureq::get(GH_URL)
-        .header("User-Agent", "trail")
-        .call()?
-        .body_mut()
-        .read_json::<Release>()?;
+    let release = get(GH_URL)?.body_mut().read_json::<Release>()?;
     let latest = release_version(&release)?;
 
     local_data.last_checked = Local::now().date_naive();
@@ -124,16 +125,14 @@ fn download_and_replace(
     temp_dir: &Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
     println!("Downloading {}...", asset.name);
-    let mut response = ureq::get(&asset.browser_download_url)
-        .header("User-Agent", "trail")
-        .call()?;
+    let mut response = get(&asset.browser_download_url)?;
     let archive_path = temp_dir.join(&asset.name);
     let mut file = fs::File::create(&archive_path)?;
     io::copy(&mut response.body_mut().as_reader(), &mut file)?;
     drop(file);
 
     // Refuse to replace the running binary with a truncated or corrupted download.
-    if sha256_file(&archive_path)? != expected_hash {
+    if format::hex(&Sha256::digest(fs::read(&archive_path)?)) != expected_hash {
         return Err(format!("Checksum mismatch for {}, update aborted", asset.name).into());
     }
 
@@ -152,9 +151,7 @@ fn expected_checksum(
         .find(|asset| asset.name == "SHA256SUMS.txt")
         .ok_or("Release is missing SHA256SUMS.txt")?;
 
-    let content = ureq::get(&sums.browser_download_url)
-        .header("User-Agent", "trail")
-        .call()?
+    let content = get(&sums.browser_download_url)?
         .body_mut()
         .read_to_string()?;
 
@@ -165,24 +162,6 @@ fn expected_checksum(
             (name.trim().trim_start_matches('*') == asset_name).then(|| hash.to_lowercase())
         })
         .ok_or_else(|| format!("SHA256SUMS.txt has no entry for {asset_name}").into())
-}
-
-fn sha256_file(path: &Path) -> Result<String, Box<dyn std::error::Error>> {
-    let mut file = fs::File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0; 8192];
-    loop {
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    Ok(hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
 }
 
 #[cfg(not(windows))]
@@ -215,28 +194,16 @@ fn find_binary(temp_dir: &Path, name: &str) -> Result<PathBuf, Box<dyn std::erro
 }
 
 fn load_local_data() -> Result<(LocalData, PathBuf), Box<dyn std::error::Error>> {
-    let data_dir = dirs::data_local_dir().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            "Unable to find local data directory.",
-        )
-    })?;
-
-    let trail_dir = data_dir.join("trail");
-    std::fs::create_dir_all(&trail_dir)?;
-
-    let file_path = trail_dir.join("trail.json");
-
-    let local_data: LocalData = match fs::read_to_string(&file_path) {
+    let file_path = sqlite::data_dir()?.join("trail.json");
+    let local_data = match fs::read_to_string(&file_path) {
         Ok(content) => serde_json::from_str(&content)?,
         Err(e) if e.kind() == io::ErrorKind::NotFound => LocalData::default(),
         Err(e) => return Err(e.into()),
     };
-
     Ok((local_data, file_path))
 }
 
-fn save_local_data(data: &LocalData, path: &PathBuf) -> Result<(), Box<dyn std::error::Error>> {
+fn save_local_data(data: &LocalData, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     fs::write(path, serde_json::to_string_pretty(data)?)?;
     Ok(())
 }

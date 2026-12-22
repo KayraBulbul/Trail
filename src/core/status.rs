@@ -71,9 +71,8 @@ pub fn log(
     project: &Project,
     count: usize,
 ) -> Result<Vec<UpdateInfo>, CoreError> {
-    Ok(sqlite::get_updates(conn, &project.id)?
+    Ok(sqlite::get_recent_updates(conn, &project.id, count)?
         .into_iter()
-        .take(count)
         .map(|update| update_info(update, Path::new(&project.directory)))
         .collect())
 }
@@ -95,12 +94,10 @@ pub fn status(conn: &Connection, project: &Project) -> Result<Status, CoreError>
             last_commit: sum.last_commit,
         });
 
-    let latest_update = log(conn, project, 1)?.into_iter().next();
-
     Ok(Status {
         project: info,
         git,
-        latest_update,
+        latest_update: log(conn, project, 1)?.into_iter().next(),
         plan: plan(conn, project, false)?,
     })
 }

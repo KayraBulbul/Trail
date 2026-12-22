@@ -59,11 +59,6 @@ impl Input {
             }
         }
     }
-
-    fn set_input(&mut self, text: String) {
-        self.input = text;
-        self.character_index = self.input.chars().count();
-    }
 }
 
 /// `base` + `name` + a separator, reusing the separator style already typed.

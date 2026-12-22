@@ -9,10 +9,6 @@ use crossterm::{
     },
     execute,
 };
-use ratatui::widgets::{ListState, TableState};
-
-use crate::ui::app::{BrowserPane, GitState};
-
 mod cli;
 mod core;
 mod database;
@@ -44,43 +40,7 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let mut terminal = ratatui::init();
     let (theme_watcher, theme) = ui::theme::ThemeWatcher::omarchy();
 
-    let mut app = ui::app::App {
-        update_rx: rx,
-        pending_release: None,
-        show_project_input: false,
-        show_update_input: false,
-        show_update_table: false,
-        show_update_popup: false,
-        show_git_view: false,
-        show_plan_input: false,
-        install_on_exit: false,
-        show_help: false,
-        help_scroll: 0,
-        detail_scroll: 0,
-        table_pane: ui::app::TablePane::default(),
-        preview_scroll: 0,
-        confirmation_scroll: 0,
-        projects: Vec::new(),
-        updates: Vec::new(),
-        project_selection: ListState::default(),
-        update_selection: TableState::default(),
-        plan: Vec::new(),
-        plan_selection: ListState::default(),
-        show_closed_plan: false,
-        pending_plan_delete_id: None,
-        opened_project_id: None,
-        opened_update_id: None,
-        pending_project_delete_id: None,
-        pending_update_delete_id: None,
-        focused_pane: BrowserPane::Projects,
-        git: GitState::default(),
-        clicks: Vec::new(),
-        update_click: None,
-        theme,
-        theme_watcher,
-        err: None,
-        exit: false,
-    };
+    let mut app = ui::app::App::new(rx, theme_watcher, theme);
 
     let supports_keyboard_enhancement = matches!(
         crossterm::terminal::supports_keyboard_enhancement(),
