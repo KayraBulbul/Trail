@@ -1,6 +1,6 @@
 [package]
 name = "trail-cli"
-version = "1.2.2"
+version = "1.2.3"
 edition = "2024"
 description = "A shared log of where you left off on each project, for you and your AI coding agents"
 readme = "README.md"
