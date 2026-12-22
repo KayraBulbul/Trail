@@ -32,20 +32,16 @@ impl HookTarget {
     }
 
     pub fn config_path(self) -> Result<PathBuf, String> {
-        match self {
-            Self::Claude => {
-                let base = env_dir("CLAUDE_CONFIG_DIR")
-                    .or_else(|| dirs::home_dir().map(|h| h.join(".claude")))
-                    .ok_or_else(|| "could not locate home directory".to_string())?;
-                Ok(base.join("settings.json"))
-            }
-            Self::Codex => {
-                let base = env_dir("CODEX_HOME")
-                    .or_else(|| dirs::home_dir().map(|h| h.join(".codex")))
-                    .ok_or_else(|| "could not locate home directory".to_string())?;
-                Ok(base.join("hooks.json"))
-            }
-        }
+        let (var, dir, file) = match self {
+            Self::Claude => ("CLAUDE_CONFIG_DIR", ".claude", "settings.json"),
+            Self::Codex => ("CODEX_HOME", ".codex", "hooks.json"),
+        };
+        let base = env::var_os(var)
+            .filter(|val| !val.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| dirs::home_dir().map(|home| home.join(dir)))
+            .ok_or("could not locate home directory")?;
+        Ok(base.join(file))
     }
 }
 
@@ -75,12 +71,16 @@ pub fn snippet_json() -> String {
 /// Merges Trail's `SessionStart` and `Stop` hooks into `path` without touching
 /// unrelated keys or duplicating existing Trail hooks.
 pub fn install_file(path: &Path) -> Result<InstallOutcome, String> {
-    let mut root = read_json_object(path, true)?;
-    let hooks = ensure_object_field(&mut root, "hooks", path)?;
+    let mut root = read_json_object(path)?.unwrap_or_default();
+    let hooks = root.entry("hooks").or_insert_with(|| json!({}));
+    let hooks = hooks.as_object_mut().ok_or_else(|| not_an_object(path))?;
 
     let mut changed = false;
     for event in HOOK_EVENTS {
-        let groups = ensure_array_field(hooks, event, path)?;
+        let groups = hooks.entry(event).or_insert_with(|| json!([]));
+        let groups = groups
+            .as_array_mut()
+            .ok_or_else(|| not_an_array(path, event))?;
         if !has_trail_hook(groups) {
             groups.push(trail_hook_group());
             changed = true;
@@ -98,52 +98,33 @@ pub fn install_file(path: &Path) -> Result<InstallOutcome, String> {
 /// Removes Trail's `SessionStart` and `Stop` hook entries from `path`, leaving
 /// all other hooks and settings intact.
 pub fn uninstall_file(path: &Path) -> Result<UninstallOutcome, String> {
-    let Some(mut root) = read_json_object_if_exists(path)? else {
+    let Some(mut root) = read_json_object(path)? else {
         return Ok(UninstallOutcome::NotInstalled);
     };
-    let Some(hooks_val) = root.get_mut("hooks") else {
+    let Some(hooks) = root.get_mut("hooks") else {
         return Ok(UninstallOutcome::NotInstalled);
     };
-    let Some(hooks) = hooks_val.as_object_mut() else {
-        return Err(format!(
-            "{}: expected \"hooks\" to be a JSON object",
-            path.display()
-        ));
-    };
+    let hooks = hooks.as_object_mut().ok_or_else(|| not_an_object(path))?;
 
     let mut changed = false;
     for event in HOOK_EVENTS {
-        let Some(groups_val) = hooks.get_mut(event) else {
+        let Some(groups) = hooks.get_mut(event) else {
             continue;
         };
-        let Some(groups) = groups_val.as_array_mut() else {
-            return Err(format!(
-                "{}: expected \"hooks.{event}\" to be a JSON array",
-                path.display()
-            ));
-        };
+        let groups = groups
+            .as_array_mut()
+            .ok_or_else(|| not_an_array(path, event))?;
 
-        let mut i = 0;
-        while i < groups.len() {
-            let mut drop_group = false;
-            if let Some(group_obj) = groups[i].as_object_mut()
-                && let Some(inner) = group_obj.get_mut("hooks").and_then(Value::as_array_mut)
-            {
-                let before = inner.len();
-                inner.retain(|entry| !is_trail_hook_entry(entry));
-                if inner.len() != before {
-                    changed = true;
-                    if inner.is_empty() {
-                        drop_group = true;
-                    }
-                }
-            }
-            if drop_group {
-                groups.remove(i);
-            } else {
-                i += 1;
-            }
-        }
+        // Take Trail's hook out of each group, and drop a group that leaves empty.
+        groups.retain_mut(|group| {
+            let Some(inner) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
+                return true;
+            };
+            let before = inner.len();
+            inner.retain(|entry| !is_trail_hook_entry(entry));
+            changed |= inner.len() != before;
+            inner.len() == before || !inner.is_empty()
+        });
 
         if groups.is_empty() {
             hooks.remove(event);
@@ -196,15 +177,17 @@ fn is_trail_hook_entry(entry: &Value) -> bool {
     trimmed == HOOK_COMMAND || trimmed.starts_with("trail hook ")
 }
 
-fn read_json_object(path: &Path, allow_missing: bool) -> Result<Map<String, Value>, String> {
-    match read_json_object_if_exists(path)? {
-        Some(map) => Ok(map),
-        None if allow_missing => Ok(Map::new()),
-        None => Err(format!("could not read {}: file not found", path.display())),
-    }
+fn not_an_object(path: &Path) -> String {
+    format!("{}: expected \"hooks\" to be a JSON object", path.display())
 }
 
-fn read_json_object_if_exists(path: &Path) -> Result<Option<Map<String, Value>>, String> {
+fn not_an_array(path: &Path, event: &str) -> String {
+    let path = path.display();
+    format!("{path}: expected \"hooks.{event}\" to be a JSON array")
+}
+
+/// The file's top-level JSON object, or `None` if there's no such file.
+fn read_json_object(path: &Path) -> Result<Option<Map<String, Value>>, String> {
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -224,35 +207,6 @@ fn read_json_object_if_exists(path: &Path) -> Result<Option<Map<String, Value>>,
             path.display()
         )),
     }
-}
-
-fn ensure_object_field<'a>(
-    map: &'a mut Map<String, Value>,
-    key: &str,
-    path: &Path,
-) -> Result<&'a mut Map<String, Value>, String> {
-    let entry = map
-        .entry(key.to_string())
-        .or_insert_with(|| Value::Object(Map::new()));
-    entry
-        .as_object_mut()
-        .ok_or_else(|| format!("{}: expected \"{key}\" to be a JSON object", path.display()))
-}
-
-fn ensure_array_field<'a>(
-    map: &'a mut Map<String, Value>,
-    key: &str,
-    path: &Path,
-) -> Result<&'a mut Vec<Value>, String> {
-    let entry = map
-        .entry(key.to_string())
-        .or_insert_with(|| Value::Array(Vec::new()));
-    entry.as_array_mut().ok_or_else(|| {
-        format!(
-            "{}: expected \"hooks.{key}\" to be a JSON array",
-            path.display()
-        )
-    })
 }
 
 /// Follows symlinks (including dangling ones) so dotfiles symlinks are never replaced
@@ -335,12 +289,6 @@ fn write_json_atomic(path: &Path, value: &Value) -> Result<(), String> {
         return Err(format!("could not update {}: {err}", target.display()));
     }
     Ok(())
-}
-
-fn env_dir(var: &str) -> Option<PathBuf> {
-    env::var_os(var)
-        .filter(|val| !val.is_empty())
-        .map(PathBuf::from)
 }
 
 #[cfg(test)]

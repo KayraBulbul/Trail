@@ -68,13 +68,10 @@ pub fn resolve_project(
 ) -> Result<Project, CoreError> {
     let projects = sqlite::get_projects(conn)?;
     if let Some(name) = name {
-        let Some(project) = projects
+        return projects
             .into_iter()
             .find(|proj| proj.name.eq_ignore_ascii_case(name))
-        else {
-            return Err(CoreError::NameNotFound);
-        };
-        return Ok(project);
+            .ok_or(CoreError::NameNotFound);
     }
 
     let normalised_dir = dunce::canonicalize(dir)?;
@@ -141,7 +138,6 @@ pub fn init_project(conn: &Connection, dir: &Path, name: Option<&str>) -> Result
     )?;
 
     let project = ProjectInfo { name, directory };
-
     Ok(Init { project, inside })
 }
 
@@ -157,7 +153,7 @@ pub fn list_projects(conn: &Connection) -> Result<Vec<ProjectSummary>, CoreError
                 .filter(|item| item.state == PlanState::Open)
                 .count();
             Ok(ProjectSummary {
-                is_git: repo::detect(Path::new(&project.directory)).is_some(),
+                is_git: repo::is_repo(Path::new(&project.directory)),
                 update_count: updates.len(),
                 last_update_at: updates.first().map(|update| update.updated_at),
                 open_plan_items,

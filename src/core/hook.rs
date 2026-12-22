@@ -1,5 +1,4 @@
 use std::{
-    fmt::Write,
     fs,
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
@@ -17,7 +16,9 @@ use crate::{
         status::{self, Status},
     },
     database::sqlite,
+    format,
     git::repo::{self, WorkingTreeSnapshot},
+    types::project::Project,
 };
 
 const SESSION_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
@@ -76,6 +77,25 @@ struct SessionBaseline {
     prompted_fingerprint: Option<String>,
 }
 
+impl SessionBaseline {
+    /// A baseline for a session that starts (or starts over) at this working tree.
+    fn now(
+        project: &Project,
+        latest_update_id: Option<String>,
+        snapshot: &WorkingTreeSnapshot,
+        prompted_fingerprint: Option<String>,
+    ) -> Self {
+        Self {
+            project_id: project.id.clone(),
+            started_at: Utc::now(),
+            latest_update_id,
+            head: snapshot.head.clone(),
+            dirty_hash: snapshot.dirty_hash.clone(),
+            prompted_fingerprint,
+        }
+    }
+}
+
 /// Default folder for per-session hook baselines: `<data_local_dir>/trail/hook-sessions`.
 pub fn default_state_dir() -> Option<PathBuf> {
     dirs::data_local_dir().map(|dir| dir.join("trail").join("hook-sessions"))
@@ -91,13 +111,8 @@ pub fn handle_hook(
     event_override: Option<HookEvent>,
     payload: &HookPayload,
 ) -> HookResult {
-    let event = event_override.or_else(|| {
-        payload
-            .hook_event_name
-            .as_deref()
-            .and_then(HookEvent::parse)
-    });
-    let Some(event) = event else {
+    let named = || HookEvent::parse(payload.hook_event_name.as_deref()?);
+    let Some(event) = event_override.or_else(named) else {
         return HookResult::Silent;
     };
 
@@ -138,7 +153,7 @@ pub fn handle_hook(
 
 fn handle_session_start(
     conn: &Connection,
-    project: &crate::types::project::Project,
+    project: &Project,
     state_dir: Option<&Path>,
     session_id: Option<&str>,
     source: Option<&str>,
@@ -154,14 +169,8 @@ fn handle_session_start(
         if !preserve_existing
             && let Some(snapshot) = repo::working_tree_snapshot(Path::new(&project.directory))
         {
-            let baseline = SessionBaseline {
-                project_id: project.id.clone(),
-                started_at: Utc::now(),
-                latest_update_id: status.latest_update.as_ref().map(|u| u.id.clone()),
-                head: snapshot.head,
-                dirty_hash: snapshot.dirty_hash,
-                prompted_fingerprint: None,
-            };
+            let latest = status.latest_update.as_ref().map(|u| u.id.clone());
+            let baseline = SessionBaseline::now(project, latest, &snapshot, None);
             save_baseline(dir, session_id, &project.id, &baseline);
         }
     }
@@ -171,7 +180,7 @@ fn handle_session_start(
 
 fn handle_stop(
     conn: &Connection,
-    project: &crate::types::project::Project,
+    project: &Project,
     state_dir: Option<&Path>,
     session_id: Option<&str>,
     stop_hook_active: bool,
@@ -181,7 +190,7 @@ fn handle_stop(
         return HookResult::Silent;
     };
 
-    let Ok(updates) = sqlite::get_updates(conn, &project.id) else {
+    let Ok(updates) = sqlite::get_recent_updates(conn, &project.id, 1) else {
         return HookResult::Silent;
     };
     let latest_update = updates.into_iter().next();
@@ -198,14 +207,8 @@ fn handle_stop(
             && latest.created_at + chrono::Duration::seconds(2) >= base.started_at;
         if is_new {
             if let (Some(dir), Some(id)) = (state_dir, session_id) {
-                let updated = SessionBaseline {
-                    project_id: project.id.clone(),
-                    started_at: Utc::now(),
-                    latest_update_id: Some(latest.id.clone()),
-                    head: snapshot.head.clone(),
-                    dirty_hash: snapshot.dirty_hash.clone(),
-                    prompted_fingerprint: None,
-                };
+                let updated =
+                    SessionBaseline::now(project, Some(latest.id.clone()), &snapshot, None);
                 save_baseline(dir, id, &project.id, &updated);
             }
             return HookResult::Silent;
@@ -249,14 +252,10 @@ fn handle_stop(
                 base.prompted_fingerprint = Some(current_fp);
                 base
             }
-            None => SessionBaseline {
-                project_id: project.id.clone(),
-                started_at: Utc::now(),
-                latest_update_id: latest_update.as_ref().map(|u| u.id.clone()),
-                head: snapshot.head.clone(),
-                dirty_hash: snapshot.dirty_hash.clone(),
-                prompted_fingerprint: Some(current_fp),
-            },
+            None => {
+                let latest = latest_update.as_ref().map(|u| u.id.clone());
+                SessionBaseline::now(project, latest, &snapshot, Some(current_fp))
+            }
         };
         save_baseline(dir, id, &project.id, &updated);
     }
@@ -287,12 +286,7 @@ fn session_file_path(state_dir: &Path, session_id: &str, project_id: &str) -> Pa
     hasher.update(session_id.as_bytes());
     hasher.update((project_id.len() as u64).to_le_bytes());
     hasher.update(project_id.as_bytes());
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        let _ = write!(&mut hex, "{byte:02x}");
-    }
-    state_dir.join(format!("{hex}.json"))
+    state_dir.join(format!("{}.json", format::hex(&hasher.finalize())))
 }
 
 fn load_baseline(state_dir: &Path, session_id: &str, project_id: &str) -> Option<SessionBaseline> {

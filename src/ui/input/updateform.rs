@@ -32,47 +32,16 @@ impl Input {
         self.character_index = self.input.chars().count();
     }
 
-    pub(super) fn reset_update(&mut self) {
-        self.editing_update = None;
-        self.update.title = None;
-        self.update.project_id = None;
-        self.update.body = None;
-        self.update.next = None;
-        self.update.branch = None;
-        self.update.commit_sha = None;
-    }
-
     pub fn submit_title(&mut self) {
-        self.update.title = if self.input.trim().is_empty() {
-            None
-        } else {
-            Some(self.input.clone())
-        };
-
-        self.input.clear();
-        self.reset_cursor();
+        self.update.title = self.take_input();
     }
 
     pub fn submit_body(&mut self) {
-        self.update.body = if self.input.trim().is_empty() {
-            None
-        } else {
-            Some(self.input.clone())
-        };
-
-        self.input.clear();
-        self.reset_cursor();
+        self.update.body = self.take_input();
     }
 
     pub fn submit_next(&mut self) {
-        self.update.next = Some(if self.input.trim().is_empty() {
-            String::from("None")
-        } else {
-            self.input.clone()
-        });
-
-        self.input.clear();
-        self.reset_cursor();
+        self.update.next = Some(self.take_input().unwrap_or_else(|| "None".to_string()));
     }
 
     pub fn submit_update(&mut self, conn: &Connection, project_id: String) -> Result<String> {
@@ -88,8 +57,8 @@ impl Input {
         };
 
         self.update_step = UpdateStep::Title;
-        self.reset_update();
-
+        self.editing_update = None;
+        self.update = UpdateDraft::default();
         Ok(id)
     }
 }

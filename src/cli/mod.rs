@@ -8,6 +8,7 @@ use std::{
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use rusqlite::Connection;
 use serde::Serialize;
+use serde_json::json;
 
 use crate::{
     core::{
@@ -18,6 +19,7 @@ use crate::{
         update::add_update,
     },
     database::sqlite,
+    format::json as to_json,
     mcp, update,
 };
 
@@ -246,11 +248,11 @@ pub fn run(command: Command, json: bool) -> Result<ExitCode, Box<dyn std::error:
             if !output.is_empty() {
                 println!("{output}");
             }
-            if had_error {
-                Ok(ExitCode::FAILURE)
+            Ok(if had_error {
+                ExitCode::FAILURE
             } else {
-                Ok(ExitCode::SUCCESS)
-            }
+                ExitCode::SUCCESS
+            })
         }
         Command::Mcp => {
             let conn = sqlite::create_database()?;
@@ -287,24 +289,20 @@ fn execute(
     json: bool,
     stdin: &mut impl Read,
 ) -> Result<String, CoreError> {
+    // The command's result as JSON, or as the text `text` makes of it.
+    fn show<T: Serialize + ?Sized>(json: bool, value: &T, text: impl Fn(&T) -> String) -> String {
+        if json { to_json(value) } else { text(value) }
+    }
+
     Ok(match command {
         Command::Status { target } => {
             let project = resolve_project(conn, cwd, target.project.as_deref())?;
-            let status = status::status(conn, &project)?;
-            if json {
-                to_json(&status)
-            } else {
-                output::status(&status)
-            }
+            show(json, &status::status(conn, &project)?, output::status)
         }
         Command::Log { target, count } => {
             let project = resolve_project(conn, cwd, target.project.as_deref())?;
             let updates = status::log(conn, &project, count)?;
-            if json {
-                to_json(&updates)
-            } else {
-                output::log(&updates)
-            }
+            show(json, updates.as_slice(), output::log)
         }
         Command::Add {
             target,
@@ -323,11 +321,9 @@ fn execute(
                 body
             };
             let update = add_update(conn, &project, &title, &body, next.as_deref(), &done)?;
-            if json {
-                to_json(&update)
-            } else {
-                output::added(&project.name, &update, &done)
-            }
+            show(json, &update, |update| {
+                output::added(&project.name, update, &done)
+            })
         }
         Command::Plan {
             project,
@@ -338,11 +334,7 @@ fn execute(
             let edit = match &action {
                 None => {
                     let items = plan(conn, &project, all)?;
-                    return Ok(if json {
-                        to_json(&items)
-                    } else {
-                        output::plan(&items)
-                    });
+                    return Ok(show(json, items.as_slice(), output::plan));
                 }
                 Some(PlanAction::Add { items }) => PlanEdit {
                     add: items,
@@ -358,27 +350,12 @@ fn execute(
                 },
             };
             let changed = edit_plan(conn, &project, &edit)?;
-            if json {
-                to_json(&changed)
-            } else {
-                output::plan_changed(&changed)
-            }
+            show(json, changed.as_slice(), output::plan_changed)
         }
-        Command::Projects => {
-            let projects = list_projects(conn)?;
-            if json {
-                to_json(&projects)
-            } else {
-                output::projects(&projects)
-            }
-        }
+        Command::Projects => show(json, list_projects(conn)?.as_slice(), output::projects),
         Command::Init { name } => {
             let init = init_project(conn, cwd, name.as_deref())?;
-            if json {
-                to_json(&init)
-            } else {
-                output::init(&init)
-            }
+            show(json, &init, output::init)
         }
         Command::Update
         | Command::Agents
@@ -424,140 +401,65 @@ fn run_hooks_action(action: HooksAction, json: bool) -> (String, bool) {
             }
             (out, false)
         }
-        HooksAction::Install { target } => {
-            let mut lines = Vec::new();
-            let mut reports = Vec::new();
-            let mut codex_installed = false;
-            let mut had_error = false;
-            for t in target.targets() {
-                match t.config_path() {
-                    Err(err) => {
-                        had_error = true;
-                        lines.push(format!("{}: error: {err}", t.label()));
-                        reports.push(HookActionReport {
-                            target: t.id(),
-                            path: None,
-                            status: "error",
-                            error: Some(err),
-                        });
-                    }
-                    Ok(path) => {
-                        let raw_path = path.to_string_lossy().into_owned();
-                        let display = output::tilde(&raw_path);
-                        match hooks::install_file(&path) {
-                            Ok(hooks::InstallOutcome::Installed) => {
-                                lines.push(format!("{}: installed hooks in {display}", t.label()));
-                                if *t == hooks::HookTarget::Codex {
-                                    codex_installed = true;
-                                }
-                                reports.push(HookActionReport {
-                                    target: t.id(),
-                                    path: Some(raw_path),
-                                    status: "installed",
-                                    error: None,
-                                });
-                            }
-                            Ok(hooks::InstallOutcome::AlreadyInstalled) => {
-                                lines.push(format!(
-                                    "{}: hooks already installed in {display}",
-                                    t.label()
-                                ));
-                                reports.push(HookActionReport {
-                                    target: t.id(),
-                                    path: Some(raw_path),
-                                    status: "already_installed",
-                                    error: None,
-                                });
-                            }
-                            Err(err) => {
-                                had_error = true;
-                                lines.push(format!("{}: error: {err}", t.label()));
-                                reports.push(HookActionReport {
-                                    target: t.id(),
-                                    path: Some(raw_path),
-                                    status: "error",
-                                    error: Some(err),
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-            if json {
-                return (to_json(&reports), had_error);
-            }
-            if codex_installed {
-                lines.push("In Codex, run `/hooks` once to review and trust the new hooks.".into());
-            }
-            (lines.join("\n"), had_error)
-        }
-        HooksAction::Uninstall { target } => {
-            let mut lines = Vec::new();
-            let mut reports = Vec::new();
-            let mut had_error = false;
-            for t in target.targets() {
-                match t.config_path() {
-                    Err(err) => {
-                        had_error = true;
-                        lines.push(format!("{}: error: {err}", t.label()));
-                        reports.push(HookActionReport {
-                            target: t.id(),
-                            path: None,
-                            status: "error",
-                            error: Some(err),
-                        });
-                    }
-                    Ok(path) => {
-                        let raw_path = path.to_string_lossy().into_owned();
-                        let display = output::tilde(&raw_path);
-                        match hooks::uninstall_file(&path) {
-                            Ok(hooks::UninstallOutcome::Removed) => {
-                                lines.push(format!("{}: removed hooks from {display}", t.label()));
-                                reports.push(HookActionReport {
-                                    target: t.id(),
-                                    path: Some(raw_path),
-                                    status: "removed",
-                                    error: None,
-                                });
-                            }
-                            Ok(hooks::UninstallOutcome::NotInstalled) => {
-                                lines.push(format!(
-                                    "{}: no Trail hooks found in {display}",
-                                    t.label()
-                                ));
-                                reports.push(HookActionReport {
-                                    target: t.id(),
-                                    path: Some(raw_path),
-                                    status: "not_installed",
-                                    error: None,
-                                });
-                            }
-                            Err(err) => {
-                                had_error = true;
-                                lines.push(format!("{}: error: {err}", t.label()));
-                                reports.push(HookActionReport {
-                                    target: t.id(),
-                                    path: Some(raw_path),
-                                    status: "error",
-                                    error: Some(err),
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-            if json {
-                return (to_json(&reports), had_error);
-            }
-            (lines.join("\n"), had_error)
-        }
+        HooksAction::Install { target } => change_hooks(target, json, true),
+        HooksAction::Uninstall { target } => change_hooks(target, json, false),
     }
 }
 
-#[derive(Serialize)]
-struct HookBlockOutput {
-    decision: &'static str,
-    reason: String,
+/// Installs or removes the hooks for each target, reporting one line (or one
+/// JSON report) per target. A target that fails doesn't stop the others.
+fn change_hooks(target: HooksTargetArg, json: bool, install: bool) -> (String, bool) {
+    let mut lines = Vec::new();
+    let mut reports = Vec::new();
+    let mut codex_installed = false;
+    for t in target.targets() {
+        let path = t.config_path();
+        let raw_path = path.as_ref().ok().map(|p| p.to_string_lossy().into_owned());
+        let display = output::tilde(raw_path.as_deref().unwrap_or_default());
+        let outcome = path.and_then(|path| {
+            Ok(if install {
+                match hooks::install_file(&path)? {
+                    hooks::InstallOutcome::Installed => {
+                        codex_installed |= *t == hooks::HookTarget::Codex;
+                        ("installed", format!("installed hooks in {display}"))
+                    }
+                    hooks::InstallOutcome::AlreadyInstalled => (
+                        "already_installed",
+                        format!("hooks already installed in {display}"),
+                    ),
+                }
+            } else {
+                match hooks::uninstall_file(&path)? {
+                    hooks::UninstallOutcome::Removed => {
+                        ("removed", format!("removed hooks from {display}"))
+                    }
+                    hooks::UninstallOutcome::NotInstalled => (
+                        "not_installed",
+                        format!("no Trail hooks found in {display}"),
+                    ),
+                }
+            })
+        });
+        let (status, line, error) = match outcome {
+            Ok((status, line)) => (status, line, None),
+            Err(err) => ("error", format!("error: {err}"), Some(err)),
+        };
+        lines.push(format!("{}: {line}", t.label()));
+        reports.push(HookActionReport {
+            target: t.id(),
+            path: raw_path,
+            status,
+            error,
+        });
+    }
+    let had_error = reports.iter().any(|report| report.error.is_some());
+    if json {
+        return (to_json(&reports), had_error);
+    }
+    if codex_installed {
+        lines.push("In Codex, run `/hooks` once to review and trust the new hooks.".into());
+    }
+    (lines.join("\n"), had_error)
 }
 
 fn execute_hook(
@@ -584,17 +486,10 @@ fn execute_hook(
             project_name,
             open_plan_ids,
         } => {
-            let body = HookBlockOutput {
-                decision: "block",
-                reason: output::hook_block_reason(&project_name, &open_plan_ids),
-            };
-            Some(serde_json::to_string(&body).expect("hook block output always serializes"))
+            let reason = output::hook_block_reason(&project_name, &open_plan_ids);
+            Some(json!({ "decision": "block", "reason": reason }).to_string())
         }
     }
-}
-
-fn to_json(value: &impl Serialize) -> String {
-    serde_json::to_string_pretty(value).expect("output types always serialize")
 }
 
 /// The error text, plus what to do about it where that's obvious.

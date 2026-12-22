@@ -1,5 +1,6 @@
 use chrono::{DateTime, Utc};
 
+#[derive(Default)]
 pub struct UpdateDraft {
     pub title: Option<String>,
     pub project_id: Option<String>,

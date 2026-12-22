@@ -5,8 +5,7 @@ use rusqlite::{Connection, Result};
 impl Input {
     pub fn edit_plan_item(&mut self, item: PlanItem) {
         self.reset_all();
-        self.input = item.text.clone();
-        self.character_index = self.input.chars().count();
+        self.set_input(item.text.clone());
         self.editing_plan_item = Some(item);
     }
 

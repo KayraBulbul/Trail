@@ -14,7 +14,7 @@ use crate::{
     update::updater::Release,
 };
 
-use crossterm::event::Event;
+use crossterm::event::{Event, MouseEventKind};
 use ratatui::{
     DefaultTerminal,
     layout::Rect,
@@ -26,7 +26,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::mpsc::Receiver,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 mod keybindings;
@@ -133,6 +133,48 @@ pub struct App {
 }
 
 impl App {
+    /// The browser with nothing loaded yet. `update_rx` delivers a newer release
+    /// if the background check finds one.
+    pub fn new(update_rx: Receiver<Release>, theme_watcher: ThemeWatcher, theme: Theme) -> Self {
+        Self {
+            update_rx,
+            pending_release: None,
+            show_project_input: false,
+            show_update_input: false,
+            show_update_table: false,
+            show_update_popup: false,
+            show_git_view: false,
+            show_plan_input: false,
+            install_on_exit: false,
+            show_help: false,
+            help_scroll: 0,
+            detail_scroll: 0,
+            table_pane: TablePane::default(),
+            preview_scroll: 0,
+            confirmation_scroll: 0,
+            projects: Vec::new(),
+            updates: Vec::new(),
+            project_selection: ListState::default(),
+            update_selection: TableState::default(),
+            plan: Vec::new(),
+            plan_selection: ListState::default(),
+            show_closed_plan: false,
+            pending_plan_delete_id: None,
+            opened_project_id: None,
+            opened_update_id: None,
+            pending_project_delete_id: None,
+            pending_update_delete_id: None,
+            focused_pane: BrowserPane::Projects,
+            git: GitState::default(),
+            clicks: Vec::new(),
+            update_click: None,
+            theme,
+            theme_watcher,
+            err: None,
+            exit: false,
+        }
+    }
+
     pub fn run(&mut self, terminal: &mut DefaultTerminal, conn: &Connection) -> io::Result<()> {
         let mut text_in = Input::new();
 
@@ -151,8 +193,20 @@ impl App {
 
             terminal.draw(|frame| self.render(frame, &mut text_in))?;
 
-            if crossterm::event::poll(Duration::from_millis(250))? {
+            // Redraw after an event, or every 250ms without one. Moving the mouse
+            // changes nothing on screen, and a terminal reports every cell it
+            // crosses, so those events are dropped rather than each drawing a frame.
+            let next_draw = Instant::now() + Duration::from_millis(250);
+            while crossterm::event::poll(next_draw.saturating_duration_since(Instant::now()))? {
                 match crossterm::event::read()? {
+                    Event::Mouse(mouse_event)
+                        if matches!(
+                            mouse_event.kind,
+                            MouseEventKind::Moved | MouseEventKind::Drag(_)
+                        ) =>
+                    {
+                        continue;
+                    }
                     Event::Key(key_event) => {
                         self.handle_key_event(key_event, &mut text_in, conn)?
                     }
@@ -161,6 +215,7 @@ impl App {
                     }
                     _ => {}
                 }
+                break;
             }
         }
 
@@ -177,6 +232,11 @@ impl App {
             && self.pending_project_delete_id.is_none()
             && self.pending_update_delete_id.is_none()
             && self.pending_plan_delete_id.is_none()
+    }
+
+    /// The update selected in the updates table.
+    fn selected_update(&self) -> Option<&Update> {
+        self.updates.get(self.update_selection.selected()?)
     }
 
     /// Selects a row of the updates table and shows its preview from the top.
@@ -198,18 +258,15 @@ impl App {
         }
     }
 
+    /// The opened update, or the opened project's latest one.
     fn displayed_update(&self) -> Option<&Update> {
-        self.updates
-            .iter()
-            .find(|update| {
-                self.opened_project_id.as_deref() == Some(update.project_id.as_str())
-                    && self.opened_update_id.as_deref() == Some(update.id.as_str())
-            })
-            .or_else(|| {
-                self.updates.iter().find(|update| {
-                    self.opened_project_id.as_deref() == Some(update.project_id.as_str())
-                })
-            })
+        let in_project = |update: &&Update| {
+            self.opened_project_id.as_deref() == Some(update.project_id.as_str())
+        };
+        let opened =
+            |update: &&Update| self.opened_update_id.as_deref() == Some(update.id.as_str());
+        let mut updates = self.updates.iter().filter(in_project);
+        updates.clone().find(opened).or_else(|| updates.next())
     }
 
     fn delete_project(&mut self, conn: &Connection, id: &str) {
@@ -229,11 +286,7 @@ impl App {
         if let Err(error) = self.reload_projects(conn) {
             self.err = Some(format!("Unable to reload projects: {error}"));
         } else {
-            let selection = if self.projects.is_empty() {
-                None
-            } else {
-                Some(previous_index.min(self.projects.len() - 1))
-            };
+            let selection = clamped(previous_index, self.projects.len());
             self.project_selection.select(selection);
         }
     }
@@ -257,8 +310,8 @@ impl App {
         } else if self.updates.is_empty() {
             self.update_selection = TableState::default();
         } else {
-            self.update_selection
-                .select(Some(previous_index.min(self.updates.len() - 1)));
+            let selection = clamped(previous_index, self.updates.len());
+            self.update_selection.select(selection);
         }
     }
 
@@ -281,22 +334,16 @@ impl App {
     }
 
     fn reload_plan(&mut self, conn: &Connection) -> Result<()> {
-        let Some(id) = self.opened_project_id.clone() else {
-            unreachable!();
-        };
-        self.plan = sqlite::get_plan_items(conn, &id)?;
+        let id = self.opened_project_id.as_deref();
+        self.plan = sqlite::get_plan_items(conn, id.expect("a project is open"))?;
         self.clamp_plan_selection(self.plan_selection.selected().unwrap_or(0));
         Ok(())
     }
 
     /// Selects the visible item at `index`, or the last one if there are fewer.
     fn clamp_plan_selection(&mut self, index: usize) {
-        let len = self.visible_plan().len();
-        self.plan_selection.select(if len == 0 {
-            None
-        } else {
-            Some(index.min(len - 1))
-        });
+        let selection = clamped(index, self.visible_plan().len());
+        self.plan_selection.select(selection);
     }
 
     /// Reloads the plan after a change to it, keeping `keep` selected when it's
@@ -331,33 +378,22 @@ impl App {
 
     fn reload_projects(&mut self, conn: &Connection) -> Result<()> {
         let projects = sqlite::get_projects(conn)?;
-
-        let selected = if projects.is_empty() { None } else { Some(0) };
-
         self.git.repos = projects
             .iter()
-            .filter(|project| repo::detect(Path::new(&project.directory)).is_some())
+            .filter(|project| repo::is_repo(Path::new(&project.directory)))
             .map(|project| project.id.clone())
             .collect();
+        self.project_selection.select(clamped(0, projects.len()));
         self.projects = projects;
-        self.project_selection.select(selected);
-
         Ok(())
     }
 
     fn reload_updates(&mut self, conn: &Connection) -> Result<()> {
-        let Some(id) = self.opened_project_id.clone() else {
-            unreachable!();
-        };
-
-        let updates = sqlite::get_updates(conn, id.as_str())?;
-
-        let selected = if updates.is_empty() { None } else { Some(0) };
-
+        let id = self.opened_project_id.as_deref();
+        self.updates = sqlite::get_updates(conn, id.expect("a project is open"))?;
         self.detail_scroll = 0;
-        self.updates = updates;
-        self.update_selection.select(selected);
-
+        let selection = clamped(0, self.updates.len());
+        self.update_selection.select(selection);
         Ok(())
     }
 
@@ -404,13 +440,8 @@ impl App {
         self.reload_git();
 
         let head = self.git.branches.iter().position(|branch| branch.is_head);
-        self.git
-            .branch_selection
-            .select(head.or(if self.git.branches.is_empty() {
-                None
-            } else {
-                Some(0)
-            }));
+        let first = clamped(0, self.git.branches.len());
+        self.git.branch_selection.select(head.or(first));
 
         // A repo without commits has no branches to pick, so go straight to its (empty) commits.
         if self.git.branches.is_empty()
@@ -431,14 +462,9 @@ impl App {
 
         match repo::branches(&dir) {
             Ok(branches) => {
-                let selected = self.git.branch_selection.selected();
-                self.git
-                    .branch_selection
-                    .select(match (selected, branches.len()) {
-                        (_, 0) => None,
-                        (Some(index), len) => Some(index.min(len - 1)),
-                        (None, _) => Some(0),
-                    });
+                let selected = self.git.branch_selection.selected().unwrap_or(0);
+                let selection = clamped(selected, branches.len());
+                self.git.branch_selection.select(selection);
                 self.git.branches = branches;
             }
             Err(error) => self.err = Some(format!("Couldn't load branches: {error}")),
@@ -448,11 +474,9 @@ impl App {
             let selected = self.git.entry_selection.selected();
             self.open_git_branch(branch);
             if let Some(index) = selected
-                && !self.git.entries.is_empty()
+                && let Some(index) = clamped(index, self.git.entries.len())
             {
-                self.git
-                    .entry_selection
-                    .select(Some(index.min(self.git.entries.len() - 1)));
+                self.git.entry_selection.select(Some(index));
             }
         }
 
@@ -497,10 +521,9 @@ impl App {
                 }
                 entries.extend(commits.into_iter().map(GitEntry::Commit));
 
-                let selected = if entries.is_empty() { None } else { Some(0) };
-                self.git.entries = entries;
                 self.git.entry_selection = ListState::default();
-                self.git.entry_selection.select(selected);
+                self.git.entry_selection.select(clamped(0, entries.len()));
+                self.git.entries = entries;
                 self.git.opened_branch = Some(branch);
             }
             Err(error) => self.err = Some(format!("Couldn't load commits: {error}")),
@@ -535,4 +558,9 @@ impl App {
             (&mut self.git.branch_selection, self.git.branches.len())
         }
     }
+}
+
+/// `index`, or the last item of a shorter list. `None` when the list is empty.
+fn clamped(index: usize, len: usize) -> Option<usize> {
+    len.checked_sub(1).map(|last| index.min(last))
 }

@@ -5,40 +5,29 @@ use std::path::{Path, PathBuf};
 use std::{env, fs, io};
 
 impl Input {
-    pub(super) fn reset_project(&mut self) {
-        self.project.name = None;
-        self.project.directory = None;
-    }
-
+    /// A blank name keeps the one already entered, if any.
     pub fn submit_name(&mut self) {
-        if self.input.trim().chars().count() > 0 {
-            self.project.name = Some(self.input.clone());
+        if let Some(name) = self.take_input() {
+            self.project.name = Some(name);
         }
-
-        self.input.clear();
-        self.reset_cursor();
     }
 
+    /// A project without a name takes the directory's last folder as its name.
     pub fn submit_directory(&mut self) {
-        if self.input.trim().chars().count() > 0 {
-            self.project.directory = Some(self.input.clone());
-        }
         if self.project.name.is_none() {
             self.project.name = Path::new(&self.input)
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned());
         }
-
-        self.input.clear();
-        self.reset_cursor();
+        if let Some(directory) = self.take_input() {
+            self.project.directory = Some(directory);
+        }
     }
 
     pub fn submit_project(&mut self, conn: &Connection) -> Result<String> {
         let id = sqlite::insert_project(conn, &self.project)?;
-
         self.project_step = ProjectStep::Name;
-        self.reset_project();
-
+        self.project = Default::default();
         Ok(id)
     }
 

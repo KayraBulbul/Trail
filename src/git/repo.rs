@@ -81,16 +81,28 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, GitError> {
     git_bytes(dir, args).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
 }
 
+/// A Unix time printed by git, such as `%ct`.
+fn timestamp(seconds: &str) -> Option<DateTime<Utc>> {
+    DateTime::from_timestamp(seconds.parse().ok()?, 0)
+}
+
+/// Whether `dir` exists and is inside a repo. It's a single git call, so use it
+/// rather than `detect` when the branch isn't needed, like when listing projects.
+pub fn is_repo(dir: &Path) -> bool {
+    dir.is_dir() && git(dir, &["rev-parse", "--is-inside-work-tree"]).is_ok()
+}
+
 /// Returns `None` if git isn't installed, `dir` doesn't exist, or `dir` isn't
 /// inside a repo. Works for subdirectories of a repo and for repos with no commits.
 pub fn detect(dir: &Path) -> Option<GitInfo> {
     if !dir.is_dir() {
         return None;
     }
-    git(dir, &["rev-parse", "--is-inside-work-tree"]).ok()?;
-
+    // There's no separate check for a repo: outside one both calls fail, and
+    // git's usual message for that skips the second.
     let head = match git(dir, &["symbolic-ref", "--short", "-q", "HEAD"]) {
         Ok(branch) => Head::Branch(branch.trim().to_string()),
+        Err(GitError::Failed(error)) if error.contains("not a git repository") => return None,
         Err(_) => Head::Detached(
             git(dir, &["rev-parse", "--short", "HEAD"])
                 .ok()?
@@ -103,23 +115,15 @@ pub fn detect(dir: &Path) -> Option<GitInfo> {
 }
 
 pub fn summary(dir: &Path) -> Result<Summary, GitError> {
-    let Some(info) = detect(dir) else {
-        return Err(GitError::Failed("not a git repository".into()));
-    };
-
-    let files_changed = git(dir, &["status", "--porcelain", "--", "."])?
-        .lines()
-        .count();
-
-    let last_commit = git(dir, &["log", "-1", "--format=%ct", "--", "."])
-        .ok()
-        .and_then(|out| out.trim().parse::<i64>().ok())
-        .and_then(|secs| DateTime::from_timestamp(secs, 0));
-
+    let info = detect(dir).ok_or_else(|| GitError::Failed("not a git repository".into()))?;
     Ok(Summary {
         head: info.head,
-        files_changed,
-        last_commit,
+        files_changed: git(dir, &["status", "--porcelain", "--", "."])?
+            .lines()
+            .count(),
+        last_commit: git(dir, &["log", "-1", "--format=%ct", "--", "."])
+            .ok()
+            .and_then(|out| timestamp(out.trim())),
     })
 }
 
@@ -141,30 +145,20 @@ pub fn branches(dir: &Path) -> Result<Vec<Branch>, GitError> {
         ],
     )?;
 
-    let mut vec: Vec<Branch> = Vec::new();
-
-    for branch in branches.lines() {
-        let split: Vec<&str> = branch.split('\t').collect();
-        let [head, name, time] = split[..] else {
-            continue;
-        };
-        let is_head = head == "*";
-        let Some(last_commit) = time
-            .parse::<i64>()
-            .ok()
-            .and_then(|secs| DateTime::from_timestamp(secs, 0))
-        else {
-            continue;
-        };
-
-        vec.push(Branch {
-            name: name.to_string(),
-            is_head,
-            last_commit,
-        });
-    }
-
-    Ok(vec)
+    // Lines that don't have exactly these fields are skipped.
+    Ok(branches
+        .lines()
+        .filter_map(|branch| {
+            let [head, name, time] = branch.split('\t').collect::<Vec<_>>()[..] else {
+                return None;
+            };
+            Some(Branch {
+                name: name.to_string(),
+                is_head: head == "*",
+                last_commit: timestamp(time)?,
+            })
+        })
+        .collect())
 }
 
 pub fn commits(dir: &Path, branch: &str, limit: usize) -> Result<Vec<Commit>, GitError> {
@@ -181,38 +175,26 @@ pub fn commits(dir: &Path, branch: &str, limit: usize) -> Result<Vec<Commit>, Gi
         ],
     )?;
 
-    let mut vec: Vec<Commit> = Vec::new();
-
-    for commit in commits.lines() {
-        let log: Vec<&str> = commit.splitn(4, '\t').collect();
-        let [sha, short_sha, unix_time, subject] = log[..] else {
-            continue;
-        };
-
-        let Some(time) = unix_time
-            .parse::<i64>()
-            .ok()
-            .and_then(|secs| DateTime::from_timestamp(secs, 0))
-        else {
-            continue;
-        };
-
-        vec.push(Commit {
-            sha: sha.to_string(),
-            short_sha: short_sha.to_string(),
-            subject: subject.to_string(),
-            time,
-        });
-    }
-
-    Ok(vec)
+    Ok(commits
+        .lines()
+        .filter_map(|commit| {
+            let [sha, short_sha, time, subject] = commit.splitn(4, '\t').collect::<Vec<_>>()[..]
+            else {
+                return None;
+            };
+            Some(Commit {
+                sha: sha.to_string(),
+                short_sha: short_sha.to_string(),
+                subject: subject.to_string(),
+                time: timestamp(time)?,
+            })
+        })
+        .collect())
 }
 
 pub fn commit_diff(dir: &Path, sha: &str) -> Result<Diff, GitError> {
     let stat = git(dir, &["show", "--stat", "--format=", sha, "--", "."])?;
-    let output = git(dir, &["show", "--format=", sha, "--", "."])?;
-
-    let (patch, truncated) = cap_lines(&output);
+    let (patch, truncated) = cap_lines(&git(dir, &["show", "--format=", sha, "--", "."])?);
     Ok(Diff {
         stat,
         patch,
@@ -222,41 +204,22 @@ pub fn commit_diff(dir: &Path, sha: &str) -> Result<Diff, GitError> {
 }
 
 pub fn uncommitted_diff(dir: &Path) -> Result<Diff, GitError> {
-    let has_commits = git(dir, &["rev-parse", "--verify", "-q", "HEAD"]).is_ok();
-    let (stat, patch, truncated) = if has_commits {
-        let stat = git(dir, &["diff", "--stat", "HEAD", "--", "."])?;
-        let output = git(dir, &["diff", "HEAD", "--", "."])?;
-        let (patch, truncated) = cap_lines(&output);
-        (stat, patch, truncated)
-    } else {
-        (String::new(), Vec::new(), false)
-    };
-
-    let untracked_files = git(
-        dir,
-        &["ls-files", "--others", "--exclude-standard", "--", "."],
-    )?;
-    let untracked = untracked_files
-        .lines()
-        .map(|line| line.to_string())
-        .collect();
-
-    Ok(Diff {
-        stat,
-        patch,
-        truncated,
-        untracked,
-    })
+    // Before the first commit there's no `HEAD` to diff against.
+    let mut diff = Diff::default();
+    if head_commit(dir).is_some() {
+        diff.stat = git(dir, &["diff", "--stat", "HEAD", "--", "."])?;
+        (diff.patch, diff.truncated) = cap_lines(&git(dir, &["diff", "HEAD", "--", "."])?);
+    }
+    let untracked = ["ls-files", "--others", "--exclude-standard", "--", "."];
+    diff.untracked = git(dir, &untracked)?.lines().map(str::to_string).collect();
+    Ok(diff)
 }
 
+/// The first `DIFF_LINE_LIMIT` lines, and whether there were more.
 fn cap_lines(text: &str) -> (Vec<String>, bool) {
-    (
-        text.lines()
-            .take(DIFF_LINE_LIMIT)
-            .map(|line| line.to_string())
-            .collect(),
-        text.lines().count() > DIFF_LINE_LIMIT,
-    )
+    let mut lines = text.lines();
+    let kept = lines.by_ref().take(DIFF_LINE_LIMIT).map(str::to_string);
+    (kept.collect(), lines.next().is_some())
 }
 
 pub fn commits_since(dir: &Path, sha: &str) -> Option<usize> {
@@ -274,18 +237,16 @@ const UNTRACKED_HASH_LIMIT: u64 = 64 * 1024;
 /// Captures the latest commit and a hash of uncommitted changes under `dir`.
 /// Returns `None` if `dir` is not inside a git repository.
 pub fn working_tree_snapshot(dir: &Path) -> Option<WorkingTreeSnapshot> {
-    detect(dir)?;
-
-    let head = git_bytes(dir, &["log", "-1", "--format=%H", "--", "."])
-        .ok()
-        .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_string())
-        .filter(|sha| !sha.is_empty());
-
+    // This fails outside a repo, so it's also the check for one.
     let status = git_bytes(
         dir,
         &["status", "--porcelain=v1", "-z", "-unormal", "--", "."],
     )
     .ok()?;
+    let head = git(dir, &["log", "-1", "--format=%H", "--", "."])
+        .ok()
+        .map(|sha| sha.trim().to_string())
+        .filter(|sha| !sha.is_empty());
     if status.is_empty() {
         return Some(WorkingTreeSnapshot {
             head,
@@ -371,16 +332,9 @@ pub fn working_tree_snapshot(dir: &Path) -> Option<WorkingTreeSnapshot> {
         }
     }
 
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        use fmt::Write;
-        let _ = write!(&mut hex, "{byte:02x}");
-    }
-
     Some(WorkingTreeSnapshot {
         head,
-        dirty_hash: Some(hex),
+        dirty_hash: Some(crate::format::hex(&hasher.finalize())),
     })
 }
 
